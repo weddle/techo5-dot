@@ -1,0 +1,173 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: weddle <6379585+weddle@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 01:27:57 +0000
+Subject: [PATCH 1/5] consys: mt8163: resolve reserved-memory via DT, mask EMI
+ base, and guard WMT init
+
+- Resolve consys-reserve-memory@5f600000 via of_reserved_mem_lookup() for loadable mt8163_stp_wmt.ko and mask stale lower 16 bits on CONSYS_EMI_MAPPING_OFFSET (& ~0xFFFFU) with SZ_2M bounds validation.
+- Guard exported mtk_wcn_wmt_func_ctrl() entry points with wmt_dev_wait_init_done() so early Wi-Fi/BT callers cannot race uninitialized gDevWmt mutexes.
+---
+diff --git a/conn_soc/common/linux/pri/include/wmt_dev.h b/conn_soc/common/linux/pri/include/wmt_dev.h
+--- a/conn_soc/common/linux/pri/include/wmt_dev.h
++++ b/conn_soc/common/linux/pri/include/wmt_dev.h
+@@ -68,6 +68,7 @@ extern INT32 wmt_dev_patch_put(osal_firmware **ppPatch);
+ extern VOID wmt_dev_patch_info_free(VOID);
+ extern VOID wmt_dev_send_cmd_to_daemon(UINT32 cmd);
+ extern MTK_WCN_BOOL wmt_dev_get_early_suspend_state(VOID);
++extern MTK_WCN_BOOL wmt_dev_wait_init_done(unsigned int timeout_ms);
+ 
+ #if CFG_WMT_DBG_SUPPORT
+ typedef struct _COEX_BUF {
+diff --git a/conn_soc/common/linux/pri/wmt_dev.c b/conn_soc/common/linux/pri/wmt_dev.c
+--- a/conn_soc/common/linux/pri/wmt_dev.c
++++ b/conn_soc/common/linux/pri/wmt_dev.c
+@@ -266,7 +266,7 @@ static UINT8 gLpbkBuf[1024] = { 0 };
+ 
+ static UINT32 gLpbkBufLog;	/* George LPBK debug */
+ static INT32 gWmtInitDone;
+-static wait_queue_head_t gWmtInitWq;
++static DECLARE_WAIT_QUEUE_HEAD(gWmtInitWq);
+ static DEFINE_MUTEX(gWmtUserspaceInitLock);
+ 
+ static INT32 wmt_userspace_init(void);
+@@ -459,6 +459,19 @@ MTK_WCN_BOOL wmt_dev_get_early_suspend_state(void)
+ 	return bRet;
+ }
+ 
++MTK_WCN_BOOL wmt_dev_wait_init_done(unsigned int timeout_ms)
++{
++	long ret;
++
++	ret = wait_event_interruptible_timeout(gWmtInitWq,
++					       gWmtInitDone != 0,
++					       msecs_to_jiffies(timeout_ms));
++	if (ret < 0 && !gWmtInitDone)
++		return MTK_WCN_BOOL_FALSE;
++
++	return (gWmtInitDone != 0) ? MTK_WCN_BOOL_TRUE : MTK_WCN_BOOL_FALSE;
++}
++
+ #if CFG_WMT_DBG_SUPPORT
+ 
+ static const WMT_DEV_DBG_FUNC wmt_dev_dbg_func[] = {
+@@ -2560,7 +2573,6 @@ static int WMT_init(void)
+ 	/* Prepare a UINT8 device */
+ 	/*static allocate chrdev */
+ 	gWmtInitDone = 0;
+-	init_waitqueue_head((wait_queue_head_t *) &gWmtInitWq);
+ 
+ 	stp_drv_init();
+ 
+diff --git a/conn_soc/common/linux/pri/wmt_exp.c b/conn_soc/common/linux/pri/wmt_exp.c
+--- a/conn_soc/common/linux/pri/wmt_exp.c
++++ b/conn_soc/common/linux/pri/wmt_exp.c
+@@ -38,6 +38,7 @@
+ */
+ #include "osal_typedef.h"
+ 
++#include "wmt_dev.h"
+ #include <wmt_exp.h>
+ #include <wmt_lib.h>
+ #include "stp_core.h"
+@@ -91,6 +92,11 @@ static MTK_WCN_BOOL mtk_wcn_wmt_func_ctrl(ENUM_WMTDRV_TYPE_T type, ENUM_WMT_OPID
+ 	MTK_WCN_BOOL bRet;
+ 	P_OSAL_SIGNAL pSignal;
+ 
++	if (MTK_WCN_BOOL_FALSE == wmt_dev_wait_init_done(5000)) {
++		WMT_WARN_FUNC("WMT userspace init not ready\n");
++		return MTK_WCN_BOOL_FALSE;
++	}
++
+ 	pOp = wmt_lib_get_free_op();
+ 	if (!pOp) {
+ 		WMT_WARN_FUNC("get_free_lxop fail\n");
+@@ -202,6 +208,11 @@ INT8 mtk_wcn_wmt_therm_ctrl(ENUM_WMTTHERM_TYPE_T eType)
+ 		return MTK_WCN_BOOL_FALSE;
+ 	}
+ 
++	if (MTK_WCN_BOOL_FALSE == wmt_dev_wait_init_done(5000)) {
++		WMT_WARN_FUNC("WMT userspace init not ready\n");
++		return MTK_WCN_BOOL_FALSE;
++	}
++
+ 	/*check if chip support thermal control function or not */
+ 	bRet = wmt_lib_is_therm_ctrl_support();
+ 	if (MTK_WCN_BOOL_FALSE == bRet) {
+@@ -281,6 +292,11 @@ MTK_WCN_BOOL mtk_wcn_wmt_dsns_ctrl(ENUM_WMTDSNS_TYPE_T eType)
+ 		return MTK_WCN_BOOL_FALSE;
+ 	}
+ 
++	if (MTK_WCN_BOOL_FALSE == wmt_dev_wait_init_done(5000)) {
++		WMT_WARN_FUNC("WMT userspace init not ready\n");
++		return MTK_WCN_BOOL_FALSE;
++	}
++
+ 	/*check if chip support thermal control function or not */
+ 	bRet = wmt_lib_is_dsns_ctrl_support();
+ 	if (MTK_WCN_BOOL_FALSE == bRet) {
+@@ -386,6 +402,11 @@ MTK_WCN_BOOL mtk_wcn_wmt_assert(ENUM_WMTDRV_TYPE_T type, UINT32 reason)
+ 	MTK_WCN_BOOL bRet = MTK_WCN_BOOL_FALSE;
+ 	P_OSAL_SIGNAL pSignal;
+ 
++	if (MTK_WCN_BOOL_FALSE == wmt_dev_wait_init_done(5000)) {
++		WMT_WARN_FUNC("WMT userspace init not ready\n");
++		return MTK_WCN_BOOL_FALSE;
++	}
++
+ 	pOp = wmt_lib_get_free_op();
+ 	if (!pOp) {
+ 		WMT_WARN_FUNC("get_free_lxop fail\n");
+diff --git a/conn_soc/common/mt8163/mtk_wcn_consys_hw.c b/conn_soc/common/mt8163/mtk_wcn_consys_hw.c
+--- a/conn_soc/common/mt8163/mtk_wcn_consys_hw.c
++++ b/conn_soc/common/mt8163/mtk_wcn_consys_hw.c
+@@ -1325,7 +1325,8 @@ INT32 mtk_wcn_consys_hw_restore(struct device *device)
+ 		addrPhy = addrPhy | 0x1000;
+ 
+ 		CONSYS_REG_WRITE(conn_reg.topckgen_base + CONSYS_EMI_MAPPING_OFFSET,
+-				 CONSYS_REG_READ(conn_reg.topckgen_base + CONSYS_EMI_MAPPING_OFFSET) | addrPhy);
++				 (CONSYS_REG_READ(conn_reg.topckgen_base + CONSYS_EMI_MAPPING_OFFSET) & ~0xFFFFU) |
++				 (addrPhy & 0x1FFFU));
+ 
+ 		WMT_PLAT_INFO_FUNC("CONSYS_EMI_MAPPING dump in restore cb(0x%08x)\n",
+ 				   CONSYS_REG_READ(conn_reg.topckgen_base + CONSYS_EMI_MAPPING_OFFSET));
+@@ -1399,6 +1400,30 @@ INT32 mtk_wcn_consys_hw_init(void)
+ 		return iRet;
+ 	}
+ 
++	if (!gConEmiPhyBase) {
++		struct device_node *rmem_np =
++			of_find_compatible_node(NULL, NULL,
++						"mediatek,consys-reserve-memory");
++		if (rmem_np) {
++			struct reserved_mem *rmem = of_reserved_mem_lookup(rmem_np);
++
++			if (rmem && rmem->base && rmem->size >= SZ_2M) {
++				gConEmiPhyBase = rmem->base;
++				WMT_PLAT_INFO_FUNC("resolved out-of-tree consys EMI base 0x%llx\n",
++						   (unsigned long long)gConEmiPhyBase);
++			} else if (rmem && rmem->size < SZ_2M) {
++				WMT_PLAT_ERR_FUNC(
++					"consys reserved-memory too small: base=0x%llx size=0x%llx (need >= 0x%x)\n",
++					(unsigned long long)rmem->base,
++					(unsigned long long)rmem->size,
++					(unsigned int)SZ_2M);
++			} else {
++				WMT_PLAT_ERR_FUNC("consys reserved-memory invalid (rmem=%p)\n", rmem);
++			}
++			of_node_put(rmem_np);
++		}
++	}
++
+ 	if (gConEmiPhyBase) {
+ #if CONSYS_EMI_MPU_SETTING
+ 		/*set MPU for EMI share Memory */
+@@ -1431,7 +1456,8 @@ emi_mpu_set_region_protection(gConEmiPhyBase,
+ 		addrPhy = addrPhy | 0x1000;
+ 
+ 		CONSYS_REG_WRITE(conn_reg.topckgen_base + CONSYS_EMI_MAPPING_OFFSET,
+-				 CONSYS_REG_READ(conn_reg.topckgen_base + CONSYS_EMI_MAPPING_OFFSET) | addrPhy);
++				 (CONSYS_REG_READ(conn_reg.topckgen_base + CONSYS_EMI_MAPPING_OFFSET) & ~0xFFFFU) |
++				 (addrPhy & 0x1FFFU));
+ 
+ 		WMT_PLAT_INFO_FUNC("CONSYS_EMI_MAPPING dump(0x%08x)\n",
+ 				   CONSYS_REG_READ(conn_reg.topckgen_base + CONSYS_EMI_MAPPING_OFFSET));

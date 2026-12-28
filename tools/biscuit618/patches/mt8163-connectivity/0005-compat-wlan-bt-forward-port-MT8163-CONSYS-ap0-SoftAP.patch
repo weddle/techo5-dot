@@ -1,0 +1,709 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: weddle <6379585+weddle@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 03:44:00 +0000
+Subject: [PATCH 5/5] compat, wlan, bt: forward-port MT8163 CONSYS, ap0 SoftAP,
+ and RX BA flush to Linux 6.18 LTS
+---
+diff --git a/btif/common/mtk_btif.c b/btif/common/mtk_btif.c
+--- a/btif/common/mtk_btif.c
++++ b/btif/common/mtk_btif.c
+@@ -25,7 +25,11 @@
+ 
+ /*-----------static function declearation----------------*/
+ static int mtk_btif_probe(struct platform_device *pdev);
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0)
++static void mtk_btif_remove(struct platform_device *pdev);
++#else
+ static int mtk_btif_remove(struct platform_device *pdev);
++#endif
+ static int mtk_btif_suspend(struct platform_device *pdev, pm_message_t state);
+ static int mtk_btif_resume(struct platform_device *pdev);
+ static int mtk_btif_drv_resume(struct device *dev);
+@@ -246,13 +250,19 @@ static int mtk_btif_probe(struct platform_device *pdev)
+ 	return 0;
+ }
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0)
++static void mtk_btif_remove(struct platform_device *pdev)
++#else
+ static int mtk_btif_remove(struct platform_device *pdev)
++#endif
+ {
+ /*Chaozhong: ToDo: to be implement*/
+ 	BTIF_INFO_FUNC("DO BTIF REMOVE\n");
+ 	platform_set_drvdata(pdev, NULL);
+ 	g_btif[0].private_data = NULL;
++#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 11, 0)
+ 	return 0;
++#endif
+ }
+ 
+ int _btif_suspend(p_mtk_btif p_btif)
+diff --git a/compat/wmt_detect_abi.c b/compat/wmt_detect_abi.c
+--- a/compat/wmt_detect_abi.c
++++ b/compat/wmt_detect_abi.c
+@@ -80,7 +80,7 @@ static const struct file_operations wmt_detect_fops = {
+ 	.read = wmt_detect_read,
+ 	.write = wmt_detect_write,
+ 	.unlocked_ioctl = wmt_detect_ioctl,
+-	.llseek = no_llseek,
++	.llseek = noop_llseek,
+ };
+ 
+ static int __init wmt_detect_abi_init(void)
+diff --git a/conn_soc/common/linux/pri/wmt_dev.c b/conn_soc/common/linux/pri/wmt_dev.c
+--- a/conn_soc/common/linux/pri/wmt_dev.c
++++ b/conn_soc/common/linux/pri/wmt_dev.c
+@@ -375,7 +375,7 @@ struct early_suspend wmt_early_suspend_handler = {
+ 	.resume = wmt_dev_late_resume,
+ };
+ 
+-#else
++#elif defined(CONFIG_FB) && defined(FB_EVENT_BLANK)
+ 
+ static struct notifier_block wmt_fb_notifier;
+ static int wmt_fb_notifier_callback(struct notifier_block *self, unsigned long event, void *data)
+@@ -2682,7 +2682,7 @@ static INT32 wmt_userspace_init(void)
+ #ifdef CONFIG_EARLYSUSPEND
+ 	register_early_suspend(&wmt_early_suspend_handler);
+ 	WMT_INFO_FUNC("register_early_suspend finished\n");
+-#else
++#elif defined(CONFIG_FB) && defined(FB_EVENT_BLANK)
+ 	wmt_fb_notifier.notifier_call = wmt_fb_notifier_callback;
+ 	ret = fb_register_client(&wmt_fb_notifier);
+ 	if (ret)
+@@ -2707,7 +2707,7 @@ static void WMT_exit(void)
+ #ifdef CONFIG_EARLYSUSPEND
+ 	unregister_early_suspend(&wmt_early_suspend_handler);
+ 	WMT_INFO_FUNC("unregister_early_suspend finished\n");
+-#else
++#elif defined(CONFIG_FB) && defined(FB_EVENT_BLANK)
+ 	fb_unregister_client(&wmt_fb_notifier);
+ #endif
+ 
+diff --git a/conn_soc/common/linux/pub/stp_chrdev_bt.c b/conn_soc/common/linux/pub/stp_chrdev_bt.c
+--- a/conn_soc/common/linux/pub/stp_chrdev_bt.c
++++ b/conn_soc/common/linux/pub/stp_chrdev_bt.c
+@@ -47,6 +47,7 @@
+ #include "btif_audio_ts.h"
+ #endif
+ 
++MODULE_DESCRIPTION("MediaTek MT8163 CONSYS STP Bluetooth HCI bridge");
+ MODULE_LICENSE("Dual BSD/GPL");
+ 
+ #define BT_DRIVER_NAME "mtk_stp_BT_chrdev"
+@@ -359,17 +360,29 @@ static int mtk_bt_hci_init(void)
+ 		return -ENOMEM;
+ 
+ 	mtk_hci.hdev->bus = HCI_VIRTUAL;
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0)
++	hci_set_quirk(mtk_hci.hdev, HCI_QUIRK_DEFERRED_SETUP);
++	/* The MT8163 BTIF firmware advertises extended LMP features but returns
++	 * a non-success status for Read Local Extended Features.  Those optional
++	 * pages are not needed for the BR/EDR transport used by this board. */
++	hci_set_quirk(mtk_hci.hdev, HCI_QUIRK_BROKEN_LOCAL_EXT_FEATURES_PAGE_2);
++#else
+ 	mtk_hci.hdev->dev_type = HCI_PRIMARY;
+ 	set_bit(HCI_QUIRK_DEFERRED_SETUP, &mtk_hci.hdev->quirks);
+ 	/* The MT8163 BTIF firmware advertises extended LMP features but returns
+ 	 * a non-success status for Read Local Extended Features.  Those optional
+ 	 * pages are not needed for the BR/EDR transport used by this board. */
+ 	set_bit(HCI_QUIRK_BROKEN_LOCAL_EXT_FEATURES_PAGE_2, &mtk_hci.hdev->quirks);
++#endif
+ 	mtk_hci.hdev->set_bdaddr = mtk_bt_hci_set_bdaddr;
+ 	mtk_hci.hdev->post_init = mtk_bt_hci_post_init;
+ 	if (mtk_bt_read_idme_bdaddr(&idme_ba) == 0) {
+ 		bacpy(&mtk_hci.hdev->public_addr, &idme_ba);
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0)
++		hci_set_quirk(mtk_hci.hdev, HCI_QUIRK_INVALID_BDADDR);
++#else
+ 		set_bit(HCI_QUIRK_INVALID_BDADDR, &mtk_hci.hdev->quirks);
++#endif
+ 		BT_INFO_FUNC("configured factory /idme/bt_mac_addr %pMR\n", &idme_ba);
+ 	}
+ 	mtk_hci.hdev->open = mtk_bt_hci_open;
+diff --git a/conn_soc/common/linux/pub/wmt_chrdev_wifi.c b/conn_soc/common/linux/pub/wmt_chrdev_wifi.c
+--- a/conn_soc/common/linux/pub/wmt_chrdev_wifi.c
++++ b/conn_soc/common/linux/pub/wmt_chrdev_wifi.c
+@@ -33,6 +33,7 @@
+ #include "wmt_exp.h"
+ #include "stp_exp.h"
+ 
++MODULE_DESCRIPTION("MediaTek MT8163 CONSYS WMT Wi-Fi mode controller");
+ MODULE_LICENSE("Dual BSD/GPL");
+ 
+ #define WIFI_DRIVER_NAME "mtk_wmt_WIFI_chrdev"
+diff --git a/conn_soc/common/mt8163/mtk_wcn_consys_hw.c b/conn_soc/common/mt8163/mtk_wcn_consys_hw.c
+--- a/conn_soc/common/mt8163/mtk_wcn_consys_hw.c
++++ b/conn_soc/common/mt8163/mtk_wcn_consys_hw.c
+@@ -70,7 +70,11 @@
+ ********************************************************************************
+ */
+ static INT32 mtk_wmt_probe(struct platform_device *pdev);
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0)
++static void mtk_wmt_remove(struct platform_device *pdev);
++#else
+ static INT32 mtk_wmt_remove(struct platform_device *pdev);
++#endif
+ 
+ 
+ /*******************************************************************************
+@@ -339,11 +343,17 @@ static INT32 mtk_wmt_probe(struct platform_device *pdev)
+ 	return 0;
+ }
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0)
++static void mtk_wmt_remove(struct platform_device *pdev)
++#else
+ static INT32 mtk_wmt_remove(struct platform_device *pdev)
++#endif
+ {
+ 	pm_runtime_disable(&pdev->dev);
+ 
++#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 11, 0)
+ 	return 0;
++#endif
+ }
+ 
+ INT32 mtk_wcn_consys_power_on(VOID)
+diff --git a/conn_soc/drv_wlan/mt_wifi/wlan/mgmt/stats.c b/conn_soc/drv_wlan/mt_wifi/wlan/mgmt/stats.c
+--- a/conn_soc/drv_wlan/mt_wifi/wlan/mgmt/stats.c
++++ b/conn_soc/drv_wlan/mt_wifi/wlan/mgmt/stats.c
+@@ -26,6 +26,7 @@
+ #include "precomp.h"
+ 
+ #if (CFG_SUPPORT_STATISTICS == 1)
++#include <linux/sched/clock.h>
+ 
+ enum EVENT_TYPE {
+ 	EVENT_RX,
+diff --git a/conn_soc/drv_wlan/mt_wifi/wlan/nic/que_mgt.c b/conn_soc/drv_wlan/mt_wifi/wlan/nic/que_mgt.c
+--- a/conn_soc/drv_wlan/mt_wifi/wlan/nic/que_mgt.c
++++ b/conn_soc/drv_wlan/mt_wifi/wlan/nic/que_mgt.c
+@@ -3164,6 +3164,7 @@ qmPopOutDueToFallWithin(IN P_RX_BA_ENTRY_T prReorderQueParm, OUT P_QUE_T prRetur
+ 	P_QUE_T prReorderQue;
+ 	BOOLEAN fgDequeuHead, fgMissing;
+ 	OS_SYSTIME rCurrentTime, *prMissTimeout;
++	UINT_32 u4Skipped = 0;
+ 
+ 	prReorderQue = &(prReorderQueParm->rReOrderQue);
+ 
+@@ -3202,7 +3203,10 @@ qmPopOutDueToFallWithin(IN P_RX_BA_ENTRY_T prReorderQueParm, OUT P_QUE_T prRetur
+ 				fgDequeuHead = TRUE;
+ 				prReorderQueParm->u2WinStart = (((prReorderedSwRfb->u2SSN) + 1) % MAX_SEQ_NO_COUNT);
+ 
+-				fgMissing = FALSE;
++				/* Keep fgMissing set: every frame still queued arrived
++				 * before this timeout expired, so skip every remaining
++				 * hole in this pass instead of stalling RX 10-30 s on burst loss. */
++				u4Skipped++;
+ 				*fgIsTimeout = TRUE;
+ 			} else
+ 				break;
+@@ -3227,6 +3231,10 @@ qmPopOutDueToFallWithin(IN P_RX_BA_ENTRY_T prReorderQueParm, OUT P_QUE_T prRetur
+ 		}
+ 	}
+ 
++	if (u4Skipped)
++		pr_info_ratelimited("ECHO_WLAN_RX_BA: timeout released %u hole(s) tid=%u win_start=%u\n",
++				    u4Skipped, prReorderQueParm->ucTid, prReorderQueParm->u2WinStart);
++
+ 	if (QUEUE_IS_EMPTY(prReorderQue))
+ 		*prMissTimeout = 0;
+ 	else {
+diff --git a/conn_soc/drv_wlan/mt_wifi/wlan/os/linux/gl_p2p_cfg80211.c b/conn_soc/drv_wlan/mt_wifi/wlan/os/linux/gl_p2p_cfg80211.c
+--- a/conn_soc/drv_wlan/mt_wifi/wlan/os/linux/gl_p2p_cfg80211.c
++++ b/conn_soc/drv_wlan/mt_wifi/wlan/os/linux/gl_p2p_cfg80211.c
+@@ -512,10 +512,18 @@ int mtk_p2p_cfg80211_scan(struct wiphy *wiphy, struct cfg80211_scan_request *req
+ 	return i4RetRslt;
+ }				/* mtk_p2p_cfg80211_scan */
+ 
+-int mtk_p2p_cfg80211_set_wiphy_params(struct wiphy *wiphy, u32 changed)
++int mtk_p2p_cfg80211_set_wiphy_params(struct wiphy *wiphy,
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
++				      int radio_idx,
++#endif
++				      u32 changed)
+ {
+ 	INT_32 i4Rslt = -EINVAL;
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
++	(void)radio_idx;
++#endif
++
+ 	do {
+ 		if (wiphy == NULL)
+ 			break;
+@@ -546,10 +554,16 @@ int mtk_p2p_cfg80211_leave_ibss(struct wiphy *wiphy, struct net_device *dev)
+ 
+ int mtk_p2p_cfg80211_set_txpower(struct wiphy *wiphy,
+ 				 struct wireless_dev *wdev,
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
++				 int radio_idx,
++#endif
+ 				 enum nl80211_tx_power_setting type, int mbm)
+ {
+ 	(void)wiphy;
+ 	(void)wdev;
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
++	(void)radio_idx;
++#endif
+ 	(void)type;
+ 	(void)mbm;
+ 
+@@ -558,10 +572,22 @@ int mtk_p2p_cfg80211_set_txpower(struct wiphy *wiphy,
+ 
+ int mtk_p2p_cfg80211_get_txpower(struct wiphy *wiphy,
+ 				 struct wireless_dev *wdev,
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
++				 int radio_idx,
++#endif
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 14, 0)
++				 unsigned int link_id,
++#endif
+ 				 int *dbm)
+ {
+ 	(void)wiphy;
+ 	(void)wdev;
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
++	(void)radio_idx;
++#endif
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 14, 0)
++	(void)link_id;
++#endif
+ 	(void)dbm;
+ 
+ 	return -EINVAL;
+@@ -620,8 +646,13 @@ int mtk_p2p_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *dev, struc
+ 		else if (wdev && wdev->u.ap.preset_chandef.chan)
+ 			chandef = &wdev->u.ap.preset_chandef;
+ 
+-		if (chandef && chandef->chan)
++		if (chandef && chandef->chan) {
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
++			mtk_p2p_cfg80211_set_channel(wiphy, dev, chandef);
++#else
+ 			mtk_p2p_cfg80211_set_channel(wiphy, chandef);
++#endif
++		}
+ 
+ 		prP2pBcnUpdateMsg = (P_MSG_P2P_BEACON_UPDATE_T) cnmMemAlloc(prGlueInfo->prAdapter,
+ 									    RAM_TYPE_MSG,
+@@ -717,13 +748,24 @@ int mtk_p2p_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *dev, struc
+ 	return i4Rslt;
+ }				/* mtk_p2p_cfg80211_start_ap */
+ 
+-int mtk_p2p_cfg80211_change_beacon(struct wiphy *wiphy, struct net_device *dev, struct cfg80211_beacon_data *info)
++int mtk_p2p_cfg80211_change_beacon(struct wiphy *wiphy, struct net_device *dev,
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
++				   struct cfg80211_ap_update *ap_update
++#else
++				   struct cfg80211_beacon_data *bcn_info
++#endif
++)
+ {
+ 	P_GLUE_INFO_T prGlueInfo = (P_GLUE_INFO_T) NULL;
+ 	INT_32 i4Rslt = -EINVAL;
+ 	P_MSG_P2P_BEACON_UPDATE_T prP2pBcnUpdateMsg = (P_MSG_P2P_BEACON_UPDATE_T) NULL;
+ 	PUINT_8 pucBuffer = (PUINT_8) NULL;
+ 	UINT_32 u4TimIeExtra = (2 + 3 + MAX_LEN_TIM_PARTIAL_BMP);
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
++	const struct cfg80211_beacon_data *info = ap_update ? &ap_update->beacon : NULL;
++#else
++	const struct cfg80211_beacon_data *info = bcn_info;
++#endif
+ 
+ 	(void)dev;
+ 
+@@ -1300,6 +1342,9 @@ mtk_p2p_cfg80211_change_iface(IN struct wiphy *wiphy,
+ }				/* mtk_p2p_cfg80211_change_iface */
+ 
+ int mtk_p2p_cfg80211_set_channel(IN struct wiphy *wiphy,
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
++				 struct net_device *dev,
++#endif
+ 				 struct cfg80211_chan_def *chandef)
+ {
+ 	INT_32 i4Rslt = -EINVAL;
+@@ -1307,6 +1352,10 @@ int mtk_p2p_cfg80211_set_channel(IN struct wiphy *wiphy,
+ 	RF_CHANNEL_INFO_T rRfChnlInfo;
+ 	ENUM_CHNL_EXT_T eSco = CHNL_EXT_SCN;
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
++	(void)dev;
++#endif
++
+ 	do {
+ 		if ((wiphy == NULL) || (chandef == NULL) || (chandef->chan == NULL))
+ 			break;
+diff --git a/conn_soc/drv_wlan/mt_wifi/wlan/os/linux/hif/ahb/ahb.c b/conn_soc/drv_wlan/mt_wifi/wlan/os/linux/hif/ahb/ahb.c
+--- a/conn_soc/drv_wlan/mt_wifi/wlan/os/linux/hif/ahb/ahb.c
++++ b/conn_soc/drv_wlan/mt_wifi/wlan/os/linux/hif/ahb/ahb.c
+@@ -245,7 +245,11 @@ static int HifAhbMiscClose(IN struct inode *Inodep, IN struct file *Filp);
+ 
+ static int HifAhbPltmProbe(IN struct platform_device *PDev);
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0)
++static void HifAhbPltmRemove(IN struct platform_device *PDev);
++#else
+ static int HifAhbPltmRemove(IN struct platform_device *PDev);
++#endif
+ 
+ #ifdef CONFIG_PM
+ static int HifAhbPltmSuspend(IN struct platform_device *PDev, pm_message_t Message);
+@@ -2123,7 +2127,11 @@ static int HifAhbPltmProbe(IN struct platform_device *PDev)
+ * \return 0
+ */
+ /*----------------------------------------------------------------------------*/
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0)
++static void HifAhbPltmRemove(IN struct platform_device *PDev)
++#else
+ static int HifAhbPltmRemove(IN struct platform_device *PDev)
++#endif
+ {
+ #if (MTK_WCN_SINGLE_MODULE == 0)
+ 	mtk_wcn_wmt_wlan_unreg();
+@@ -2135,7 +2143,9 @@ static int HifAhbPltmRemove(IN struct platform_device *PDev)
+ 	}
+ #endif /* CONF_HIF_PMIC_TEST */
+ 
++#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 11, 0)
+ 	return 0;
++#endif
+ }
+ 
+ #ifdef CONFIG_PM
+diff --git a/conn_soc/drv_wlan/mt_wifi/wlan/os/linux/include/gl_p2p_ioctl.h b/conn_soc/drv_wlan/mt_wifi/wlan/os/linux/include/gl_p2p_ioctl.h
+--- a/conn_soc/drv_wlan/mt_wifi/wlan/os/linux/include/gl_p2p_ioctl.h
++++ b/conn_soc/drv_wlan/mt_wifi/wlan/os/linux/include/gl_p2p_ioctl.h
+@@ -538,7 +538,11 @@ int mtk_p2p_cfg80211_add_station(struct wiphy *wiphy, struct net_device *dev,
+ int mtk_p2p_cfg80211_change_station(struct wiphy *wiphy, struct net_device *dev,
+ 				    const u8 *mac, struct station_parameters *params);
+ 
+-int mtk_p2p_cfg80211_set_wiphy_params(struct wiphy *wiphy, u32 changed);
++int mtk_p2p_cfg80211_set_wiphy_params(struct wiphy *wiphy,
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
++				      int radio_idx,
++#endif
++				      u32 changed);
+ 
+ int mtk_p2p_cfg80211_connect(struct wiphy *wiphy, struct net_device *dev, struct cfg80211_connect_params *sme);
+ 
+@@ -561,9 +565,20 @@ int mtk_p2p_cfg80211_scan(struct wiphy *wiphy, struct cfg80211_scan_request *req
+ int mtk_p2p_cfg80211_cancel_remain_on_channel(struct wiphy *wiphy, struct wireless_dev *wdev, u64 cookie);
+ 
+ int mtk_p2p_cfg80211_set_txpower(struct wiphy *wiphy,
+-				 struct wireless_dev *wdev, enum nl80211_tx_power_setting type, int mbm);
++				 struct wireless_dev *wdev,
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
++				 int radio_idx,
++#endif
++				 enum nl80211_tx_power_setting type, int mbm);
+ 
+-int mtk_p2p_cfg80211_get_txpower(struct wiphy *wiphy, struct wireless_dev *wdev, int *dbm);
++int mtk_p2p_cfg80211_get_txpower(struct wiphy *wiphy, struct wireless_dev *wdev,
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
++				 int radio_idx,
++#endif
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 14, 0)
++				 unsigned int link_id,
++#endif
++				 int *dbm);
+ 
+ int mtk_p2p_cfg80211_deauth(struct wiphy *wiphy, struct net_device *dev, struct cfg80211_deauth_request *req);
+ 
+@@ -571,7 +586,13 @@ int mtk_p2p_cfg80211_disassoc(struct wiphy *wiphy, struct net_device *dev, struc
+ 
+ int mtk_p2p_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *dev, struct cfg80211_ap_settings *settings);
+ 
+-int mtk_p2p_cfg80211_change_beacon(struct wiphy *wiphy, struct net_device *dev, struct cfg80211_beacon_data *info);
++int mtk_p2p_cfg80211_change_beacon(struct wiphy *wiphy, struct net_device *dev,
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
++				   struct cfg80211_ap_update *ap_update
++#else
++				   struct cfg80211_beacon_data *bcn_info
++#endif
++);
+ 
+ int mtk_p2p_cfg80211_mgmt_tx(struct wiphy *wiphy,
+ 			     struct wireless_dev *wdev,
+@@ -582,7 +603,11 @@ int mtk_p2p_cfg80211_stop_ap(struct wiphy *wiphy, struct net_device *dev, unsign
+ 
+ int mtk_p2p_cfg80211_del_station(struct wiphy *wiphy, struct net_device *dev, struct station_del_parameters *params);
+ 
+-int mtk_p2p_cfg80211_set_channel(struct wiphy *wiphy, struct cfg80211_chan_def *chandef);
++int mtk_p2p_cfg80211_set_channel(struct wiphy *wiphy,
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
++				 struct net_device *dev,
++#endif
++				 struct cfg80211_chan_def *chandef);
+ 
+ void mtk_p2p_cfg80211_mgmt_frame_register(struct wiphy *wiphy, struct wireless_dev *wdev, u16 frame_type, bool reg);
+ 
+diff --git a/conn_soc/drv_wlan/mt_wifi/wlan/os/linux/platform.c b/conn_soc/drv_wlan/mt_wifi/wlan/os/linux/platform.c
+--- a/conn_soc/drv_wlan/mt_wifi/wlan/os/linux/platform.c
++++ b/conn_soc/drv_wlan/mt_wifi/wlan/os/linux/platform.c
+@@ -153,7 +153,11 @@
+ static atomic_t fgSuspendFlag = ATOMIC_INIT(0);
+ static atomic_t fgIndicateWoW = ATOMIC_INIT(0);
+ static int wlan_probe(struct platform_device *pdev);
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0)
++static void wlan_remove(struct platform_device *pdev);
++#else
+ static int wlan_remove(struct platform_device *pdev);
++#endif
+ static int wlan_suspend(struct platform_device *pdev, pm_message_t state);
+ static int wlan_resume(struct platform_device *pdev);
+ static void wlan_release(struct device *dev);
+@@ -433,11 +437,17 @@ static int wlan_probe(struct platform_device *pdev)
+ 	return 0;
+ }
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0)
++static void wlan_remove(struct platform_device *pdev)
++#else
+ static int wlan_remove(struct platform_device *pdev)
++#endif
+ {
+ 	platform_set_drvdata(pdev, NULL);
+ 	DBGLOG(INIT, INFO, "wlan platform driver remove\n");
++#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 11, 0)
+ 	return 0;
++#endif
+ }
+ 
+ static void wlan_shutdown(struct platform_device *pdev)
+diff --git a/conn_soc/drv_wlan/mt_wifi/wlan/os/version.h b/conn_soc/drv_wlan/mt_wifi/wlan/os/version.h
+--- a/conn_soc/drv_wlan/mt_wifi/wlan/os/version.h
++++ b/conn_soc/drv_wlan/mt_wifi/wlan/os/version.h
+@@ -122,7 +122,7 @@
+ #define NIC_AUTHOR      "NIC_AUTHOR"
+ #endif
+ #ifndef NIC_DESC
+-#define NIC_DESC        "NIC_DESC"
++#define NIC_DESC        "MediaTek MT8163 CONSYS WLAN & SoftAP Driver"
+ #endif
+ 
+ #ifndef NIC_NAME
+diff --git a/tests/test_bluetooth_hci_bridge_contract.py b/tests/test_bluetooth_hci_bridge_contract.py
+--- a/tests/test_bluetooth_hci_bridge_contract.py
++++ b/tests/test_bluetooth_hci_bridge_contract.py
+@@ -29,6 +29,10 @@ class Mt8163BluetoothBridgeContractTests(unittest.TestCase):
+             "set_bit(HCI_QUIRK_DEFERRED_SETUP, &mtk_hci.hdev->quirks);",
+             driver,
+         )
++        self.assertIn(
++            "hci_set_quirk(mtk_hci.hdev, HCI_QUIRK_DEFERRED_SETUP);",
++            driver,
++        )
+         self.assertNotIn("hci_dev_clear_flag(mtk_hci.hdev, HCI_SETUP);", driver)
+ 
+     @unittest.skipUnless(KERNEL_SRC, "KERNEL_SRC not set")
+diff --git a/tests/test_softap_ap0_contract.py b/tests/test_softap_ap0_contract.py
+--- a/tests/test_softap_ap0_contract.py
++++ b/tests/test_softap_ap0_contract.py
+@@ -146,7 +146,7 @@ class SoftApAp0ContractTests(unittest.TestCase):
+             cfg_src,
+         )
+         start_ap = cfg_src.split("int mtk_p2p_cfg80211_start_ap(", 1)[1].split(
+-            "struct cfg80211_beacon_data", 1
++            "int mtk_p2p_cfg80211_change_beacon(", 1
+         )[0]
+         self.assertIn("settings->chandef", start_ap)
+         self.assertNotIn("wdev->preset_chandef", start_ap)
+@@ -156,6 +156,9 @@ class SoftApAp0ContractTests(unittest.TestCase):
+         change_bcn = cfg_src.split("int mtk_p2p_cfg80211_change_beacon(", 1)[1].split(
+             "int mtk_p2p_cfg80211_stop_ap(", 1
+         )[0]
++        self.assertIn("struct cfg80211_ap_update *ap_update", change_bcn)
++        self.assertIn("struct cfg80211_beacon_data *bcn_info", change_bcn)
++        self.assertIn("ap_update ? &ap_update->beacon : NULL", change_bcn)
+         self.assertIn("MAX_LEN_TIM_PARTIAL_BMP", change_bcn)
+         self.assertIn("UINT_32 u4Len", change_bcn)
+         self.assertIn("i4Rslt = 0;", change_bcn)
+diff --git a/tests/test_wlan_rx_reorder_timeout_contract.py b/tests/test_wlan_rx_reorder_timeout_contract.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_wlan_rx_reorder_timeout_contract.py
+@@ -0,0 +1,181 @@
++#!/usr/bin/env python3
++"""Compiled contract for the RX block-ack reorder miss timeout.
++
++qmPopOutDueToFallWithin() is compiled from que_mgt.c against the driver's own
++queue and timeout macros. Once the miss timeout has expired, one call must
++release every queued frame across every hole. Releasing one hole per call left
++a burst loss waiting a new arrival plus a full timeout per hole, and RX stalled
++for 10-30 s while the link stayed associated.
++"""
++
++from pathlib import Path
++import re
++import subprocess
++import tempfile
++import textwrap
++import unittest
++
++
++ROOT = Path(__file__).resolve().parent.parent
++WLAN = ROOT / "conn_soc/drv_wlan/mt_wifi/wlan"
++QUE_MGT = WLAN / "nic/que_mgt.c"
++
++
++def macro(header: Path, name: str) -> str:
++    """Return a #define from a driver header, continuation lines included."""
++    text = header.read_text(encoding="utf-8")
++    match = re.search(
++        rf"^#define {name}\b(?:[^\n]*\\\n)*[^\n]*$", text, re.MULTILINE
++    )
++    if not match:
++        raise AssertionError(f"{name} not found in {header}")
++    return match.group(0)
++
++
++def function(source: str) -> str:
++    start = source.index("BOOLEAN\nqmPopOutDueToFallWithin(")
++    end = source.index("VOID qmPopOutDueToFallAhead(", start)
++    return source[start:end]
++
++
++HARNESS = textwrap.dedent(
++    r"""
++    #include <stdio.h>
++    #include <stdlib.h>
++
++    typedef unsigned char UINT_8;
++    typedef unsigned short UINT_16;
++    typedef unsigned int UINT_32;
++    typedef unsigned char BOOLEAN;
++    typedef unsigned int OS_SYSTIME;
++    #define TRUE 1
++    #define FALSE 0
++    #define IN
++    #define OUT
++    #define QUE_ASSERT(x)
++    typedef struct _QUE_ENTRY_T {
++        struct _QUE_ENTRY_T *prNext, *prPrev;
++    } QUE_ENTRY_T, *P_QUE_ENTRY_T;
++    typedef struct { P_QUE_ENTRY_T prHead, prTail; UINT_32 u4NumElem; } QUE_T, *P_QUE_T;
++    typedef struct { QUE_ENTRY_T rQueEntry; UINT_16 u2SSN; } SW_RFB_T, *P_SW_RFB_T;
++    typedef struct {
++        QUE_T rReOrderQue;
++        UINT_16 u2WinStart, u2WinEnd, u2WinSize;
++        UINT_8 ucStaRecIdx, ucTid;
++    } RX_BA_ENTRY_T, *P_RX_BA_ENTRY_T;
++
++    static OS_SYSTIME now;
++    static int logged;
++    static OS_SYSTIME g_arMissTimeout[1][8];
++    #define MSEC_TO_SYSTIME(ms) (ms)
++    #define GET_CURRENT_SYSTIME(p) (*(p) = now)
++    #define DBGLOG(...) do { } while (0)
++    #define pr_info_ratelimited(...) (logged++)
++
++    @MACROS@
++
++    @FUNCTION@
++
++    static SW_RFB_T frames[16];
++    static int failures;
++
++    static void check(int ok, const char *what)
++    {
++        if (!ok) {
++            printf("FAIL: %s\n", what);
++            failures++;
++        }
++    }
++
++    static void scenario(const char *name, UINT_16 win_start, const int *ssn, int n,
++                         OS_SYSTIME miss, OS_SYSTIME at, const int *want, int want_n,
++                         UINT_16 want_start, BOOLEAN want_empty, BOOLEAN want_timeout,
++                         OS_SYSTIME want_miss)
++    {
++        RX_BA_ENTRY_T ba = { { NULL, NULL, 0 }, win_start, 0, 64, 0, 3 };
++        QUE_T out = { NULL, NULL, 0 };
++        BOOLEAN timeout = 2, empty;
++        P_QUE_ENTRY_T e;
++        int i = 0;
++
++        for (int k = 0; k < n; k++) {
++            frames[k].u2SSN = (UINT_16)ssn[k];
++            frames[k].rQueEntry.prPrev = ba.rReOrderQue.prTail;
++            QUEUE_INSERT_TAIL(&ba.rReOrderQue, &frames[k].rQueEntry);
++        }
++        g_arMissTimeout[0][3] = miss;
++        now = at;
++        logged = 0;
++        empty = qmPopOutDueToFallWithin(&ba, &out, &timeout);
++        for (e = out.prHead; e; e = e->prNext, i++)
++            if (i >= want_n || ((P_SW_RFB_T)e)->u2SSN != want[i])
++                break;
++        printf("%s: released %u, win_start %u\n", name, out.u4NumElem, ba.u2WinStart);
++        check(i == want_n && e == NULL && out.u4NumElem == (UINT_32)want_n, name);
++        check(ba.u2WinStart == want_start, "window start");
++        check(ba.u2WinEnd == (want_start + 63) % MAX_SEQ_NO_COUNT, "window end");
++        check(empty == want_empty, "return value");
++        check(timeout == want_timeout, "timeout flag");
++        check(g_arMissTimeout[0][3] == want_miss, "miss timeout");
++        check(logged == (want_timeout ? 1 : 0), "rate-limited log");
++    }
++
++    int main(void)
++    {
++        static const int burst[] = { 101, 102, 104, 105, 107 };
++        scenario("expired timeout releases every hole", 100, burst, 5, 5,
++                 5 + QM_RX_BA_ENTRY_MISS_TIMEOUT_MS, burst, 5, 108, TRUE, TRUE, 0);
++        scenario("pending timeout holds every frame", 100, burst, 5, 5,
++                 5 + QM_RX_BA_ENTRY_MISS_TIMEOUT_MS - 1, NULL, 0, 100, FALSE, FALSE, 5);
++        static const int order[] = { 100, 101, 103 }, up[] = { 100, 101 };
++        scenario("in-order frames up to a hole", 100, order, 3, 0, 77, up, 2, 102,
++                 FALSE, FALSE, 77);
++        static const int wrap[] = { 0, 2 };
++        scenario("expired timeout across the wrap", 4095, wrap, 2, 9,
++                 9 + QM_RX_BA_ENTRY_MISS_TIMEOUT_MS, wrap, 2, 3, TRUE, TRUE, 0);
++        if (failures)
++            return 1;
++        puts("compiled reorder timeout contract: PASS");
++        return 0;
++    }
++    """
++)
++
++
++class RxReorderTimeoutContract(unittest.TestCase):
++    def test_expired_miss_timeout_releases_every_hole(self) -> None:
++        include = WLAN / "include"
++        macros = "\n".join(
++            [
++                macro(include / "queue.h", "QUEUE_IS_EMPTY"),
++                macro(include / "queue.h", "QUEUE_GET_HEAD"),
++                macro(include / "queue.h", "QUEUE_INSERT_TAIL"),
++                macro(include / "mgmt/cnm_timer.h", "CHECK_FOR_EXPIRATION"),
++                macro(include / "mgmt/cnm_timer.h", "CHECK_FOR_TIMEOUT"),
++                macro(include / "nic/nic_rx.h", "MAX_SEQ_NO_COUNT"),
++                macro(include / "nic/que_mgt.h", "QM_RX_BA_ENTRY_MISS_TIMEOUT_MS"),
++            ]
++        )
++        harness = HARNESS.replace("@MACROS@", macros).replace(
++            "@FUNCTION@", function(QUE_MGT.read_text(encoding="utf-8"))
++        )
++        with tempfile.TemporaryDirectory() as directory:
++            temp = Path(directory)
++            source = temp / "reorder_timeout_contract.c"
++            binary = temp / "reorder_timeout_contract"
++            source.write_text(harness, encoding="utf-8")
++            subprocess.run(
++                ["gcc", "-std=c99", "-Wall", "-Werror", str(source), "-o", str(binary)],
++                check=True,
++                capture_output=True,
++                text=True,
++            )
++            result = subprocess.run(
++                [str(binary)], check=False, capture_output=True, text=True
++            )
++        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
++        self.assertIn("compiled reorder timeout contract: PASS", result.stdout)
++
++
++if __name__ == "__main__":
++    unittest.main()

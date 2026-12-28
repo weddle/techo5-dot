@@ -1,0 +1,5 @@
+0001-consys-mt8163-resolve-reserved-memory-via-DT-mask-EM.patch
+0002-bluetooth-mt8163_stp_bt-inject-factory-idme-bt_mac_a.patch
+0003-wlan-mt8163_wlan-enable-request_firmware-loader-and-.patch
+0004-wlan-mt8163_wlan-enable-and-forward-port-ap0-SoftAP-.patch
+0005-compat-wlan-bt-forward-port-MT8163-CONSYS-ap0-SoftAP.patch

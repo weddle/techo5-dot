@@ -1,0 +1,795 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: aslater3 <34077387+aslater3@users.noreply.github.com>
+Date: Tue, 20 Oct 2026 14:09:32 +0000
+Subject: [PATCH 18/40] thermal: add Amazon virtual sensor thermistor driver
+
+IIO-backed NCP15XH103 thermistors for Radar-Puffin/Giza with the vendor
+sysfs attributes, exposed through the thermal framework.
+
+Imported from LibreEcho-Linux-6.1 ac890a53b229.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/Documentation/arch/arm/amazon-virtual-sensor-thermistor.rst b/Documentation/arch/arm/amazon-virtual-sensor-thermistor.rst
+new file mode 100644
+--- /dev/null
++++ b/Documentation/arch/arm/amazon-virtual-sensor-thermistor.rst
+@@ -0,0 +1,48 @@
++Amazon MT8163 virtual thermistor support
++========================================
++
++Status: implemented.
++
++Radar-Puffin/Giza has three thermistors described by
++``amazon,virtual_sensor_thermistor`` nodes. Logical sensor indices 0, 1 and 2
++are connected to MT8163 AUXADC hardware inputs 0, 14 and 15 respectively.
++The AUXADC provider supports the MT8163 compatible, its ``auxadc-main`` clock
++name, ``#io-channel-cells`` and the verified 12-bit 0--1500 mV conversion.
++
++``drivers/thermal/amazon_virtual_sensor_thermistor.c`` is the IIO consumer. It
++uses the Giza board electrical values from the vendor kernel:
++
++* 39,000 ohm pull-up;
++* 195,652 ohm critical-low clamp;
++* 1,800 mV pull-up voltage; and
++* table 7, Murata NCP15XH103F03RC, from -40 to 125 degrees Celsius.
++
++ADC and probe errors are returned to callers; the driver does not substitute a
++constant temperature. Voltage is converted to resistance with the vendor
++divider formula and then interpolated through the board table. Readings are
++reported in millidegrees Celsius through a Linux thermal zone named
++``mtkts_bts0``, ``mtkts_bts1`` or ``mtkts_bts2``.
++
++Vendor userspace ABI
++--------------------
++
++Each platform node retains these attributes:
++
++``temp`` (read-only)
++  Current calibrated temperature in millidegrees Celsius.
++
++``params`` (read/write)
++  Reads as ``offset=N alpha=N weight=N``. A single value is updated with
++  ``offset N``, ``alpha N`` or ``weight N``.
++
++The device-tree offset sign and the Radar-Puffin/Giza offset, alpha and weight
++values are preserved. These writable values remain virtual-sensor policy
++metadata, as in the vendor driver; they do not replace or bias the calibrated
++physical thermistor reading exposed by ``temp`` and the thermal zone.
++
++Configuration
++-------------
++
++The relevant symbols are ``CONFIG_MEDIATEK_MT6577_AUXADC`` and
++``CONFIG_AMAZON_VIRTUAL_SENSOR_THERMISTOR``. The reusable ARM fragment is
++``arch/arm/configs/libreecho_mt8163_thermistor.config``.
+diff --git a/Documentation/devicetree/bindings/thermal/amazon,virtual-sensor-thermistor.yaml b/Documentation/devicetree/bindings/thermal/amazon,virtual-sensor-thermistor.yaml
+new file mode 100644
+--- /dev/null
++++ b/Documentation/devicetree/bindings/thermal/amazon,virtual-sensor-thermistor.yaml
+@@ -0,0 +1,69 @@
++# SPDX-License-Identifier: (GPL-2.0 OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/thermal/amazon,virtual-sensor-thermistor.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Amazon MT8163 virtual sensor thermistor
++
++maintainers:
++  - Andy Slater <34077387+aslater3@users.noreply.github.com>
++
++description: |
++  IIO-backed Murata NCP15XH103F03RC thermistors used by Amazon MT8163
++  Radar-Puffin/Giza boards. The offset, alpha and weight properties retain
++  the parameters consumed by the vendor virtual thermal policy.
++
++properties:
++  compatible:
++    const: amazon,virtual_sensor_thermistor
++
++  io-channels:
++    maxItems: 1
++    description: MT8163 AUXADC input carrying the thermistor divider voltage.
++
++  aux_channel_num:
++    minimum: 0
++    maximum: 2
++    description: Legacy logical sensor index, distinct from the AUXADC input.
++
++  thermistor,offset:
++    $ref: /schemas/types.yaml#/definitions/uint32
++
++  thermistor,offset.sign:
++    enum:
++      - plus
++      - minus
++
++  thermistor,alpha:
++    $ref: /schemas/types.yaml#/definitions/uint32
++
++  thermistor,weight:
++    $ref: /schemas/types.yaml#/definitions/uint32
++
++  virtual-sensor-id:
++    $ref: /schemas/types.yaml#/definitions/uint32
++
++required:
++  - compatible
++  - io-channels
++  - aux_channel_num
++  - thermistor,offset
++  - thermistor,offset.sign
++  - thermistor,alpha
++  - thermistor,weight
++
++additionalProperties: false
++
++examples:
++  - |
++    thermistor {
++        compatible = "amazon,virtual_sensor_thermistor";
++        io-channels = <&auxadc 0>;
++        aux_channel_num = <0>;
++        thermistor,offset = <15000>;
++        thermistor,offset.sign = "plus";
++        thermistor,alpha = <15>;
++        thermistor,weight = <400>;
++    };
++...
+diff --git a/drivers/thermal/Kconfig b/drivers/thermal/Kconfig
+--- a/drivers/thermal/Kconfig
++++ b/drivers/thermal/Kconfig
+@@ -17,6 +17,17 @@ menuconfig THERMAL
+ 
+ if THERMAL
+ 
++config AMAZON_VIRTUAL_SENSOR_THERMISTOR
++	tristate "Amazon MT8163 virtual sensor thermistor"
++	depends on OF
++	depends on IIO
++	default y if MACH_MT8163
++	help
++	  Enable the IIO-backed NCP15XH103 thermistors used by Amazon
++	  Radar-Puffin/Giza MT8163 boards. The driver preserves the vendor
++	  per-device temp and writable params sysfs attributes and exposes
++	  each sensor through the Linux thermal framework.
++
+ config THERMAL_NETLINK
+ 	bool "Thermal netlink management"
+ 	depends on NET
+diff --git a/drivers/thermal/Makefile b/drivers/thermal/Makefile
+--- a/drivers/thermal/Makefile
++++ b/drivers/thermal/Makefile
+@@ -61,6 +61,7 @@ obj-y				+= qcom/
+ obj-y				+= tegra/
+ obj-$(CONFIG_HISI_THERMAL)     += hisi_thermal.o
+ obj-y				+= mediatek/
++obj-$(CONFIG_AMAZON_VIRTUAL_SENSOR_THERMISTOR) += amazon_virtual_sensor_thermistor.o
+ obj-$(CONFIG_GENERIC_ADC_THERMAL)	+= thermal-generic-adc.o
+ obj-$(CONFIG_UNIPHIER_THERMAL)	+= uniphier_thermal.o
+ obj-$(CONFIG_AMLOGIC_THERMAL)     += amlogic_thermal.o
+diff --git a/drivers/thermal/amazon_virtual_sensor_thermistor.c b/drivers/thermal/amazon_virtual_sensor_thermistor.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/thermal/amazon_virtual_sensor_thermistor.c
+@@ -0,0 +1,377 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Amazon virtual sensor thermistor
++ *
++ * Modern IIO consumer for the MT8163 Radar-Puffin/Giza board thermistors.
++ */
++
++#include <linux/iio/consumer.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/thermal.h>
++
++#define GIZA_PULL_UP_OHM		39000
++#define GIZA_CRITICAL_LOW_OHM		195652
++#define GIZA_PULL_UP_MV			1800
++#define AMAZON_THERMISTOR_DMF		1000
++
++struct amazon_thermistor_point {
++	int temp;
++	int resistance;
++};
++
++/* Giza table 7: Murata NCP15XH103F03RC. */
++static const struct amazon_thermistor_point giza_table[] = {
++	{ -40, 188500 }, { -35, 144300 }, { -30, 111300 },
++	{ -25,  86560 }, { -20,  67790 }, { -15,  53460 },
++	{ -10,  42450 }, {  -5,  33930 }, {   0,  27280 },
++	{   5,  22070 }, {  10,  17960 }, {  15,  14700 },
++	{  20,  12090 }, {  25,  10000 }, {  30,   8312 },
++	{  35,   6942 }, {  40,   5826 }, {  45,   4911 },
++	{  50,   4158 }, {  55,   3536 }, {  60,   3019 },
++	{  65,   2588 }, {  70,   2227 }, {  75,   1924 },
++	{  80,   1668 }, {  85,   1451 }, {  90,   1267 },
++	{  95,   1110 }, { 100,    975 }, { 105,    860 },
++	{ 110,    760 }, { 115,    674 }, { 120,    599 },
++	{ 125,    534 },
++};
++
++struct amazon_thermistor {
++	struct device *dev;
++	struct iio_channel *channel;
++	struct thermal_zone_device *tzd;
++	struct mutex params_lock;
++	int offset;
++	int alpha;
++	int weight;
++	int filtered_temp;
++	bool filter_valid;
++	u32 logical_channel;
++};
++
++static int amazon_thermistor_resistance_to_temp(int resistance, int *temp_mc)
++{
++	int i;
++	int temp;
++
++	if (resistance >= giza_table[0].resistance) {
++		*temp_mc = giza_table[0].temp * 1000;
++		return 0;
++	}
++
++	if (resistance <= giza_table[ARRAY_SIZE(giza_table) - 1].resistance) {
++		*temp_mc = giza_table[ARRAY_SIZE(giza_table) - 1].temp * 1000;
++		return 0;
++	}
++
++	for (i = 1; i < ARRAY_SIZE(giza_table); i++) {
++		int resistance_hi = giza_table[i - 1].resistance;
++		int resistance_lo = giza_table[i].resistance;
++		int temp_hi = giza_table[i - 1].temp;
++		int temp_lo = giza_table[i].temp;
++
++		if (resistance < resistance_lo)
++			continue;
++
++		/* Keep the vendor table's integer-degree interpolation ABI. */
++		temp = ((resistance - resistance_lo) * temp_hi +
++			(resistance_hi - resistance) * temp_lo) /
++		       (resistance_hi - resistance_lo);
++		*temp_mc = temp * 1000;
++		return 0;
++	}
++
++	return -ERANGE;
++}
++
++/*
++ * The true temperature at the thermistor, in millicelsius, straight off the
++ * NCP15XH103 curve. This is what the thermal framework is entitled to: a zone's
++ * temp is defined to be a temperature, and every generic consumer -- a trip
++ * point, a governor, the UI, someone with cat -- reads it as one.
++ */
++static int amazon_thermistor_read_temp_raw(struct amazon_thermistor *sensor,
++					   int *temp)
++{
++	int critical_mv;
++	int resistance;
++	int mv;
++	int raw_temp;
++	int ret;
++
++	ret = iio_read_channel_processed(sensor->channel, &mv);
++	if (ret < 0)
++		return dev_err_probe(sensor->dev, ret,
++				     "failed to read AUXADC channel\n");
++
++	if (mv < 0)
++		return -ERANGE;
++
++	critical_mv = GIZA_CRITICAL_LOW_OHM * GIZA_PULL_UP_MV /
++		      (GIZA_CRITICAL_LOW_OHM + GIZA_PULL_UP_OHM);
++
++	if (mv > critical_mv) {
++		resistance = GIZA_CRITICAL_LOW_OHM;
++	} else {
++		if (mv >= GIZA_PULL_UP_MV)
++			return -ERANGE;
++
++		resistance = GIZA_PULL_UP_OHM * mv /
++			     (GIZA_PULL_UP_MV - mv);
++	}
++
++	ret = amazon_thermistor_resistance_to_temp(resistance, &raw_temp);
++	if (ret < 0)
++		return ret;
++
++	*temp = raw_temp;
++	return 0;
++}
++
++/*
++ * The vendor virtual-sensor transform: weight/1000 * EMA(raw - offset).
++ *
++ * This does not produce a temperature and is not meant to. It produces one
++ * sensor's weighted *contribution* to a virtual sensor, which the vendor design
++ * sums across the board thermistors and the SoC sensor to estimate the
++ * temperature of the enclosure. With this board's parameters -- offset 9 or
++ * 10 C, weight 200 -- a thermistor sitting at 70 C contributes 12.2, and three
++ * of them contribute 0.2 each, so the weights only reach unity once the
++ * aggregate that consumes them exists.
++ *
++ * No such aggregate exists in this tree, and until one does the transform has
++ * no consumer other than the sysfs attributes below, which keep it for the
++ * vendor tooling that expects this exact number.
++ */
++static int amazon_thermistor_read_temp(struct amazon_thermistor *sensor,
++				       int *temp)
++{
++	int raw_temp;
++	int ret;
++
++	ret = amazon_thermistor_read_temp_raw(sensor, &raw_temp);
++	if (ret < 0)
++		return ret;
++
++	mutex_lock(&sensor->params_lock);
++	raw_temp -= sensor->offset;
++	if (!sensor->filter_valid) {
++		sensor->filtered_temp = raw_temp;
++		sensor->filter_valid = true;
++	} else {
++		sensor->filtered_temp =
++			sensor->alpha * raw_temp +
++			(AMAZON_THERMISTOR_DMF - sensor->alpha) *
++			sensor->filtered_temp;
++		sensor->filtered_temp /= AMAZON_THERMISTOR_DMF;
++	}
++	*temp = sensor->weight * sensor->filtered_temp /
++		AMAZON_THERMISTOR_DMF;
++	mutex_unlock(&sensor->params_lock);
++	return 0;
++}
++
++static int amazon_thermistor_get_temp(struct thermal_zone_device *tzd,
++				      int *temp)
++{
++	struct amazon_thermistor *sensor = thermal_zone_device_priv(tzd);
++
++	return amazon_thermistor_read_temp_raw(sensor, temp);
++}
++
++static const struct thermal_zone_device_ops amazon_thermistor_tz_ops = {
++	.get_temp = amazon_thermistor_get_temp,
++};
++
++static ssize_t temp_show(struct device *dev, struct device_attribute *attr,
++			 char *buf)
++{
++	struct amazon_thermistor *sensor = dev_get_drvdata(dev);
++	int temp;
++	int ret;
++
++	ret = amazon_thermistor_read_temp(sensor, &temp);
++	if (ret)
++		return ret;
++
++	return sysfs_emit(buf, "%d\n", temp);
++}
++static DEVICE_ATTR_RO(temp);
++
++static ssize_t params_show(struct device *dev, struct device_attribute *attr,
++			   char *buf)
++{
++	struct amazon_thermistor *sensor = dev_get_drvdata(dev);
++	int alpha;
++	int offset;
++	int weight;
++
++	mutex_lock(&sensor->params_lock);
++	offset = sensor->offset;
++	alpha = sensor->alpha;
++	weight = sensor->weight;
++	mutex_unlock(&sensor->params_lock);
++
++	return sysfs_emit(buf, "offset=%d alpha=%d weight=%d\n",
++			  offset, alpha, weight);
++}
++
++static ssize_t params_store(struct device *dev, struct device_attribute *attr,
++			    const char *buf, size_t count)
++{
++	struct amazon_thermistor *sensor = dev_get_drvdata(dev);
++	char param[20];
++	int value;
++
++	if (sscanf(buf, "%19s %d", param, &value) != 2)
++		return -EINVAL;
++
++	mutex_lock(&sensor->params_lock);
++	if (!strcmp(param, "offset"))
++		sensor->offset = value;
++	else if (!strcmp(param, "alpha"))
++		sensor->alpha = value;
++	else if (!strcmp(param, "weight"))
++		sensor->weight = value;
++	else {
++		mutex_unlock(&sensor->params_lock);
++		return -EINVAL;
++	}
++	sensor->filter_valid = false;
++	mutex_unlock(&sensor->params_lock);
++
++	return count;
++}
++static DEVICE_ATTR_RW(params);
++
++static struct attribute *amazon_thermistor_attrs[] = {
++	&dev_attr_temp.attr,
++	&dev_attr_params.attr,
++	NULL,
++};
++
++static const struct attribute_group amazon_thermistor_group = {
++	.attrs = amazon_thermistor_attrs,
++};
++
++static void amazon_thermistor_unregister_tz(void *data)
++{
++	thermal_zone_device_unregister(data);
++}
++
++static int amazon_thermistor_read_params(struct device *dev,
++					 struct amazon_thermistor *sensor)
++{
++	const char *sign;
++	u32 value;
++	int ret;
++
++	ret = of_property_read_u32(dev->of_node, "thermistor,offset", &value);
++	if (ret)
++		return ret;
++	sensor->offset = value;
++
++	ret = of_property_read_string(dev->of_node, "thermistor,offset.sign",
++				      &sign);
++	if (ret)
++		return ret;
++	if (!strcmp(sign, "minus"))
++		sensor->offset = -sensor->offset;
++	else if (strcmp(sign, "plus"))
++		return -EINVAL;
++
++	ret = of_property_read_u32(dev->of_node, "thermistor,alpha", &value);
++	if (ret)
++		return ret;
++	sensor->alpha = value;
++
++	ret = of_property_read_u32(dev->of_node, "thermistor,weight", &value);
++	if (ret)
++		return ret;
++	sensor->weight = value;
++
++	ret = of_property_read_u32(dev->of_node, "aux_channel_num",
++				   &sensor->logical_channel);
++	if (ret)
++		return ret;
++	if (sensor->logical_channel > 2)
++		return -EINVAL;
++
++	return 0;
++}
++
++static int amazon_thermistor_probe(struct platform_device *pdev)
++{
++	struct amazon_thermistor *sensor;
++	char *zone_name;
++	int ret;
++
++	sensor = devm_kzalloc(&pdev->dev, sizeof(*sensor), GFP_KERNEL);
++	if (!sensor)
++		return -ENOMEM;
++
++	sensor->dev = &pdev->dev;
++	mutex_init(&sensor->params_lock);
++
++	ret = amazon_thermistor_read_params(&pdev->dev, sensor);
++	if (ret)
++		return dev_err_probe(&pdev->dev, ret,
++				     "invalid thermistor parameters\n");
++
++	sensor->channel = devm_iio_channel_get(&pdev->dev, NULL);
++	if (IS_ERR(sensor->channel))
++		return dev_err_probe(&pdev->dev, PTR_ERR(sensor->channel),
++				     "failed to get AUXADC channel\n");
++
++	platform_set_drvdata(pdev, sensor);
++
++	ret = devm_device_add_group(&pdev->dev, &amazon_thermistor_group);
++	if (ret)
++		return ret;
++
++	zone_name = devm_kasprintf(&pdev->dev, GFP_KERNEL, "mtkts_bts%u",
++				   sensor->logical_channel);
++	if (!zone_name)
++		return -ENOMEM;
++
++	sensor->tzd = thermal_tripless_zone_device_register(zone_name, sensor,
++							    &amazon_thermistor_tz_ops,
++							    NULL);
++	if (IS_ERR(sensor->tzd))
++		return dev_err_probe(&pdev->dev, PTR_ERR(sensor->tzd),
++				     "failed to register thermal zone\n");
++
++	ret = devm_add_action_or_reset(&pdev->dev,
++				       amazon_thermistor_unregister_tz,
++				       sensor->tzd);
++	if (ret)
++		return ret;
++
++	ret = thermal_zone_device_enable(sensor->tzd);
++	if (ret)
++		return dev_err_probe(&pdev->dev, ret,
++				     "failed to enable thermal zone\n");
++
++	return 0;
++}
++
++static const struct of_device_id amazon_thermistor_of_match[] = {
++	{ .compatible = "amazon,virtual_sensor_thermistor" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, amazon_thermistor_of_match);
++
++static struct platform_driver amazon_thermistor_driver = {
++	.probe = amazon_thermistor_probe,
++	.driver = {
++		.name = "amazon-virtual-sensor-thermistor",
++		.of_match_table = amazon_thermistor_of_match,
++	},
++};
++module_platform_driver(amazon_thermistor_driver);
++
++MODULE_AUTHOR("LibreEcho contributors");
++MODULE_DESCRIPTION("Amazon MT8163 virtual sensor thermistor");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/thermal/test_amazon_thermistor_policy_contract.py b/drivers/thermal/test_amazon_thermistor_policy_contract.py
+new file mode 100644
+--- /dev/null
++++ b/drivers/thermal/test_amazon_thermistor_policy_contract.py
+@@ -0,0 +1,237 @@
++#!/usr/bin/env python3
++"""Regression contract for the Radar-Puffin thermal policy.
++
++Two behavioural contracts are asserted here, because the ARM32 workflow only
++compiles these paths and would not notice either being undone.
++
++1. The temperature API split. A thermal zone's temperature is defined to be a
++   temperature, and every generic consumer -- a trip point, a governor, the UI,
++   anyone with cat -- reads it as one. So the zone's .get_temp callback must
++   return the raw thermistor reading. The vendor virtual-sensor transform
++   (weight/1000 * EMA(raw - offset)) does not produce a temperature at all: it
++   produces one sensor's weighted contribution to an aggregate that does not
++   exist in this tree. It is retained only for the device-specific sysfs `temp`
++   attribute, which vendor tooling expects to keep returning that exact number.
++
++   The failure this prevents is a later refactor quietly reunifying the two
++   callbacks. That reads as a cleanup -- two functions doing nearly the same
++   thing -- and it would silently put a number that is not a temperature back
++   in front of every trip point and governor, at which point thermal throttling
++   stops working and nothing fails loudly.
++
++2. The zone policy values. Polling is the only path by which a trip is ever
++   noticed on this board (mtk_thermal implements .get_temp and no .set_trips),
++   so the passive polling delay is the entire reaction time, and the trip
++   temperatures are the policy itself. Both trips were previously hex literals
++   that disagreed with their own comments, so the values are asserted here in
++   the decimal millicelsius the bindings actually specify.
++
++Run from the kernel source root:
++
++    python3 drivers/thermal/test_amazon_thermistor_policy_contract.py
++"""
++
++import re
++import sys
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[2]
++
++DRIVER = ROOT / "drivers/thermal/amazon_virtual_sensor_thermistor.c"
++DTS = ROOT / "arch/arm/boot/dts/mediatek/libreecho-radar-puffin.dts"
++
++# The transform's three ingredients. None may appear in the raw reader.
++TRANSFORM_TERMS = ("offset", "filter", "weight")
++
++
++def strip_comments(text):
++    """Remove C/dts block and line comments.
++
++    Essential rather than cosmetic: the comments in both files discuss the
++    offset, the weights and the literal trip temperatures, so matching against
++    uncommented source would produce both false passes and false failures.
++    """
++    text = re.sub(r"/\*.*?\*/", " ", text, flags=re.DOTALL)
++    text = re.sub(r"//[^\n]*", " ", text)
++    return text
++
++
++def block_after(text, anchor):
++    """Return the brace-matched block that follows anchor, or None."""
++    index = text.find(anchor)
++    if index < 0:
++        return None
++    start = text.find("{", index)
++    if start < 0:
++        return None
++    depth = 0
++    for position in range(start, len(text)):
++        if text[position] == "{":
++            depth += 1
++        elif text[position] == "}":
++            depth -= 1
++            if depth == 0:
++                return text[start:position + 1]
++    return None
++
++
++def calls(body, function):
++    """True if body calls function, matching the name exactly.
++
++    Written as a bounded match because amazon_thermistor_read_temp is a strict
++    prefix of amazon_thermistor_read_temp_raw; a substring test would report the
++    raw reader as a call to the transform and pass a genuinely broken split.
++    """
++    return re.search(re.escape(function) + r"\s*\(", body) is not None
++
++
++def check_driver(failures):
++    if not DRIVER.exists():
++        failures.append(f"missing source file: {DRIVER}")
++        return
++    text = strip_comments(DRIVER.read_text(encoding="utf-8"))
++
++    zone_callback = block_after(text, "static int amazon_thermistor_get_temp(")
++    if zone_callback is None:
++        failures.append("amazon_thermistor_get_temp() not found")
++    else:
++        if not calls(zone_callback, "amazon_thermistor_read_temp_raw"):
++            failures.append(
++                "amazon_thermistor_get_temp() does not read the raw "
++                "thermistor temperature; the thermal zone must report a real "
++                "temperature to trip points and governors"
++            )
++        if calls(zone_callback, "amazon_thermistor_read_temp"):
++            failures.append(
++                "amazon_thermistor_get_temp() applies the vendor "
++                "virtual-sensor transform; that value is a weighted "
++                "contribution, not a temperature, and trip points would be "
++                "compared against it"
++            )
++
++    sysfs = block_after(text, "static ssize_t temp_show(")
++    if sysfs is None:
++        failures.append("temp_show() not found")
++    elif not calls(sysfs, "amazon_thermistor_read_temp"):
++        failures.append(
++            "temp_show() no longer applies the vendor virtual-sensor "
++            "transform; the device-specific temp attribute is expected by "
++            "vendor tooling to keep returning that exact number"
++        )
++
++    raw_reader = block_after(
++        text, "static int amazon_thermistor_read_temp_raw(")
++    if raw_reader is None:
++        failures.append("amazon_thermistor_read_temp_raw() not found")
++    else:
++        for term in TRANSFORM_TERMS:
++            if term in raw_reader:
++                failures.append(
++                    f"amazon_thermistor_read_temp_raw() references '{term}'; "
++                    "the raw reader must return the thermistor curve result "
++                    "untransformed"
++                )
++
++    transform = block_after(text, "static int amazon_thermistor_read_temp(")
++    if transform is None:
++        failures.append("amazon_thermistor_read_temp() not found")
++    else:
++        for term in TRANSFORM_TERMS:
++            if term not in transform:
++                failures.append(
++                    f"amazon_thermistor_read_temp() no longer references "
++                    f"'{term}'; the vendor transform is offset, EMA filter and "
++                    "weight together"
++                )
++
++    if not re.search(r"\.get_temp\s*=\s*amazon_thermistor_get_temp", text):
++        failures.append(
++            "the thermal zone ops no longer bind .get_temp to "
++            "amazon_thermistor_get_temp"
++        )
++
++
++def property_value(block, name):
++    match = re.search(re.escape(name) + r"\s*=\s*<([^>]*)>", block)
++    return match.group(1).strip() if match else None
++
++
++def check_trip(failures, trips, node, expected_temp, expected_type):
++    block = block_after(trips, node)
++    if block is None:
++        failures.append(f"thermal trip '{node}' not found")
++        return
++    for name, expected in (("temperature", expected_temp),
++                           ("hysteresis", "2000")):
++        actual = property_value(block, name)
++        if actual is None:
++            failures.append(f"trip '{node}' has no {name}")
++        elif actual != expected:
++            failures.append(
++                f"trip '{node}' {name} is {actual}, expected {expected} "
++                "(millicelsius, decimal)"
++            )
++    if not re.search(r'type\s*=\s*"' + expected_type + r'"', block):
++        failures.append(f"trip '{node}' is not type \"{expected_type}\"")
++
++
++def check_dts(failures):
++    if not DTS.exists():
++        failures.append(f"missing device tree: {DTS}")
++        return
++    text = strip_comments(DTS.read_text(encoding="utf-8"))
++
++    zone = block_after(text, "cpu-thermal")
++    if zone is None:
++        failures.append("cpu-thermal zone not found")
++        return
++
++    # Polling is the only path by which a trip is noticed, so the passive
++    # delay is the entire reaction time.
++    for name, expected in (("polling-delay-passive", "250"),
++                           ("polling-delay", "1000"),
++                           ("sustainable-power", "2000")):
++        actual = property_value(zone, name)
++        if actual is None:
++            failures.append(f"cpu-thermal has no {name}")
++        elif actual != expected:
++            failures.append(
++                f"cpu-thermal {name} is {actual}, expected {expected}"
++            )
++
++    trips = block_after(zone, "trips")
++    if trips is None:
++        failures.append("cpu-thermal has no trips node")
++    else:
++        check_trip(failures, trips, "trip-point0", "68000", "passive")
++        check_trip(failures, trips, "trip-point1", "80000", "passive")
++        check_trip(failures, trips, "cpu-critical", "117000", "critical")
++
++    # step_wise regulates toward the target trip; binding the cooling devices
++    # to the lower threshold instead would cap the clock while merely warm.
++    maps = block_after(zone, "cooling-maps")
++    if maps is None:
++        failures.append("cpu-thermal has no cooling-maps node")
++    elif not re.search(r"trip\s*=\s*<&target>", maps):
++        failures.append(
++            "the cooling map does not bind the target trip; step_wise "
++            "regulates toward target, not toward the lower threshold"
++        )
++
++
++def main():
++    failures = []
++    check_driver(failures)
++    check_dts(failures)
++
++    if failures:
++        print("Radar-Puffin thermal policy contract: FAIL")
++        for failure in failures:
++            print(f"  - {failure}")
++        return 1
++    print("Radar-Puffin thermal policy contract: PASS")
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())

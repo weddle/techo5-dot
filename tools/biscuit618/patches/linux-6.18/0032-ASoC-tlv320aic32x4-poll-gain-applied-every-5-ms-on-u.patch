@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: aslater3 <34077387+aslater3@users.noreply.github.com>
+Date: Tue, 27 Oct 2026 14:08:16 +0000
+Subject: [PATCH 32/40] ASoC: tlv320aic32x4: poll gain-applied every 5 ms on
+ unmute
+
+Playback unmute waits for the DAC gain-applied flag, polled every 100 ms
+with msleep(). Measured on the Echo Dot during a Sendspin stream start:
+8 polls (~0.8 s) of a 1.15 s prepare, and every start rounded up to the
+next 100 ms tick. Poll with usleep_range(5000, 6000) instead (msleep(5)
+would round up to two jiffies), keeping the same 2.2 s ceiling (440
+polls). Saves up to ~95 ms per playback start for AirPlay, Bluetooth and
+Sendspin alike; the gain ramp itself is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/sound/soc/codecs/tlv320aic32x4.c b/sound/soc/codecs/tlv320aic32x4.c
+--- a/sound/soc/codecs/tlv320aic32x4.c
++++ b/sound/soc/codecs/tlv320aic32x4.c
+@@ -58,8 +58,10 @@ struct aic32x4_priv {
+ };
+ 
+ #define AIC32X4_GAIN_APPLIED		AIC32X4_REG(1, 63)
+-#define AIC32X4_GAIN_APPLIED_POLL_MS	100
+-#define AIC32X4_GAIN_APPLIED_RETRIES	22
++/* Poll the gain-applied flag finely: playback starts as soon as the codec
++ * has applied the gain, not on the next 100 ms tick. Same 2.2 s ceiling. */
++#define AIC32X4_GAIN_APPLIED_POLL_US	5000
++#define AIC32X4_GAIN_APPLIED_RETRIES	440
+ #define AIC32X4_GAIN_APPLIED_MONO	BIT(6)
+ #define AIC32X4_GAIN_APPLIED_STEREO	(BIT(7) | BIT(6))
+ 
+@@ -1686,7 +1688,8 @@ static int aic32x4_apply_playback_mute(struct snd_soc_component *component,
+ 		return aic32x4_playback_fail_closed(component, status);
+ 	while ((status & gain_ready_mask) != gain_ready_mask &&
+ 	       retry < AIC32X4_GAIN_APPLIED_RETRIES) {
+-		msleep(AIC32X4_GAIN_APPLIED_POLL_MS);
++		usleep_range(AIC32X4_GAIN_APPLIED_POLL_US,
++			     AIC32X4_GAIN_APPLIED_POLL_US + 1000);
+ 		status = snd_soc_component_read(component, AIC32X4_GAIN_APPLIED);
+ 		if (status < 0)
+ 			return aic32x4_playback_fail_closed(component, status);

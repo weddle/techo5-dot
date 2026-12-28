@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: aslater3 <34077387+aslater3@users.noreply.github.com>
+Date: Tue, 20 Oct 2026 14:20:50 +0000
+Subject: [PATCH 27/40] misc: add host support for the out-of-tree MT8163
+ CONSYS stack
+
+The MT8163 WMT/STP/BTIF, Wi-Fi and Bluetooth stack (about 213k lines of
+vendor code) is now maintained as external modules in
+LibreEcho-mt8163-connectivity instead of under drivers/misc/mediatek.
+
+It needs WIRELESS_EXT, WEXT_PRIV and ZLIB_DEFLATE, which have no prompt
+and cannot be enabled by an external module, so add a host option that
+selects the same infrastructure the in-tree MTK_MT8163_CONSYS did.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -655,6 +655,26 @@ config AMZ_PRIVACY
+ 	  lights the mute button's lamp from a software mute without
+ 	  entering the privacy latch.
+ 
++config MTK_MT8163_CONSYS_HOST
++	bool "Kernel support for the out-of-tree MT8163 CONSYS stack"
++	depends on ARM && ARCH_MEDIATEK && OF && HAS_IOMEM
++	depends on NET && RFKILL && MODULES
++	select CFG80211
++	select CRC32
++	select FW_LOADER
++	select ZLIB_DEFLATE
++	select WIRELESS
++	select WIRELESS_EXT
++	select WEXT_CORE
++	select WEXT_PROC
++	select WEXT_PRIV
++	help
++	  Build in the kernel infrastructure needed by the MT8163 CONSYS
++	  WMT/STP/BTIF, Wi-Fi and Bluetooth modules, which are maintained
++	  outside this tree in LibreEcho-mt8163-connectivity.  Several of
++	  these symbols are not user-selectable, so an external module
++	  cannot request them itself.
++
+ source "drivers/misc/c2port/Kconfig"
+ source "drivers/misc/eeprom/Kconfig"
+ source "drivers/misc/cb710/Kconfig"

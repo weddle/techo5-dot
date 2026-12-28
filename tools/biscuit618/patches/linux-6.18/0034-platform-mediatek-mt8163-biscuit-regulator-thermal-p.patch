@@ -1,0 +1,496 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: weddle <6379585+weddle@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 01:27:53 +0000
+Subject: [PATCH 34/40] platform: mediatek: mt8163: biscuit regulator, thermal,
+ pinctrl, MUSB, and WDT fixes
+
+- regulator/fan53555: support Silergy SYM827 (600 mV..1.3875 V, 12.5 mV step) for Biscuit CPU vproc rail while keeping PMIC buck_vproc fixed at 1.150 V vcore.
+- thermal/amazon_virtual_sensor_thermistor: add BTS_Temperature_Table7 (ntc-table=7, 10 kOhm pull-up) and signed virtual-sensor weights matching stock 3.18 kernel.
+- pinctrl-mtk-common: handle PIN_CONFIG_SLEW_RATE cleanly without CONSYS pin-group probe warnings.
+- usb/musb/mediatek: preserve peripheral gadget pull-up when role switch reports USB_ROLE_NONE on micro-USB host connections.
+- watchdog/mtk_wdt: demote routine mtk_wdt_ping keepalive printk to dev_dbg (P2).
+---
+diff --git a/drivers/pinctrl/mediatek/pinctrl-mtk-common.c b/drivers/pinctrl/mediatek/pinctrl-mtk-common.c
+--- a/drivers/pinctrl/mediatek/pinctrl-mtk-common.c
++++ b/drivers/pinctrl/mediatek/pinctrl-mtk-common.c
+@@ -395,6 +395,9 @@ static int mtk_pconf_parse_conf(struct pinctrl_dev *pctldev,
+ 	case PIN_CONFIG_DRIVE_STRENGTH:
+ 		ret = mtk_pconf_set_driving(pctl, pin, arg);
+ 		break;
++	case PIN_CONFIG_SLEW_RATE:
++		/* Stock MT8163 devdata leaves spec_slew_rate_set NULL (no-op). */
++		break;
+ 	default:
+ 		ret = -EINVAL;
+ 	}
+diff --git a/drivers/regulator/fan53555.c b/drivers/regulator/fan53555.c
+--- a/drivers/regulator/fan53555.c
++++ b/drivers/regulator/fan53555.c
+@@ -71,6 +71,7 @@ enum fan53555_vendor {
+ 	FAN53555_VENDOR_ROCKCHIP,	/* RK8600, RK8601 */
+ 	RK8602_VENDOR_ROCKCHIP,		/* RK8602, RK8603 */
+ 	FAN53555_VENDOR_SILERGY,
++	FAN53555_VENDOR_SILERGY_SYM827,
+ 	FAN53526_VENDOR_TCS,
+ };
+ 
+@@ -127,6 +128,7 @@ struct fan53555_device_info {
+ 	struct regulator_desc desc;
+ 	struct regulator_init_data *regulator;
+ 	/* IC Type and Rev */
++	unsigned int id1;
+ 	int chip_id;
+ 	int chip_rev;
+ 	/* Voltage setting register */
+@@ -419,6 +421,32 @@ static int fan53555_voltages_setup_silergy(struct fan53555_device_info *di)
+ 	return 0;
+ }
+ 
++static int fan53555_voltages_setup_sym827(struct fan53555_device_info *di)
++{
++	/*
++	 * Echo Dot 2 (biscuit) uses Silergy SY8827P / SYM827 @ 0x60:
++	 * Silergy vendor bits ID1[7:5] == 4 (DIE_ID 0, 8, or 9),
++	 * VOUT = 0.600V + NSELx * 12.5mV (0.600V .. 1.3875V).
++	 */
++	if (((di->id1 >> 5) & 0x7) != 4 &&
++	    di->chip_id != SILERGY_SYR82X &&
++	    di->chip_id != SILERGY_SYR83X) {
++		dev_err(di->dev,
++			"Unsupported SYM827 ID1=0x%02x Chip ID %d!\n",
++			di->id1, di->chip_id);
++		return -EINVAL;
++	}
++	di->vsel_min = 600000;
++	di->vsel_step = 12500;
++	di->slew_reg = FAN53555_CONTROL;
++	di->slew_mask = CTL_SLEW_MASK;
++	di->ramp_delay_table = slew_rates;
++	di->n_ramp_values = ARRAY_SIZE(slew_rates);
++	di->vsel_count = FAN53555_NVOLTAGES;
++
++	return 0;
++}
++
+ static int fan53526_voltages_setup_tcs(struct fan53555_device_info *di)
+ {
+ 	switch (di->chip_id) {
+@@ -458,6 +486,7 @@ static int fan53555_device_setup(struct fan53555_device_info *di,
+ 	case FAN53555_VENDOR_FAIRCHILD:
+ 	case FAN53555_VENDOR_ROCKCHIP:
+ 	case FAN53555_VENDOR_SILERGY:
++	case FAN53555_VENDOR_SILERGY_SYM827:
+ 		switch (pdata->sleep_vsel_id) {
+ 		case FAN53555_VSEL_ID_0:
+ 			di->sleep_reg = FAN53555_VSEL0;
+@@ -532,6 +561,7 @@ static int fan53555_device_setup(struct fan53555_device_info *di,
+ 	case FAN53555_VENDOR_FAIRCHILD:
+ 	case FAN53555_VENDOR_ROCKCHIP:
+ 	case FAN53555_VENDOR_SILERGY:
++	case FAN53555_VENDOR_SILERGY_SYM827:
+ 		di->mode_reg = di->vol_reg;
+ 		di->mode_mask = VSEL_MODE;
+ 		break;
+@@ -581,6 +611,9 @@ static int fan53555_device_setup(struct fan53555_device_info *di,
+ 	case FAN53555_VENDOR_SILERGY:
+ 		ret = fan53555_voltages_setup_silergy(di);
+ 		break;
++	case FAN53555_VENDOR_SILERGY_SYM827:
++		ret = fan53555_voltages_setup_sym827(di);
++		break;
+ 	case FAN53526_VENDOR_TCS:
+ 		ret = fan53526_voltages_setup_tcs(di);
+ 		break;
+@@ -660,6 +693,9 @@ static const struct of_device_id __maybe_unused fan53555_dt_ids[] = {
+ 	}, {
+ 		.compatible = "rockchip,rk8602",
+ 		.data = (void *)RK8602_VENDOR_ROCKCHIP
++	}, {
++		.compatible = "silergy,sym827-regulator",
++		.data = (void *)FAN53555_VENDOR_SILERGY_SYM827,
+ 	}, {
+ 		.compatible = "silergy,syr827",
+ 		.data = (void *)FAN53555_VENDOR_SILERGY,
+@@ -701,7 +737,10 @@ static int fan53555_regulator_probe(struct i2c_client *client)
+ 				     "Platform data not found!\n");
+ 
+ 	di->regulator = pdata->regulator;
+-	di->vendor = (uintptr_t)i2c_get_match_data(client);
++	if (np && of_device_is_compatible(np, "silergy,sym827-regulator"))
++		di->vendor = FAN53555_VENDOR_SILERGY_SYM827;
++	else
++		di->vendor = (uintptr_t)i2c_get_match_data(client);
+ 	if (!dev_fwnode(&client->dev)) {
+ 		/* if no ramp constraint set, get the pdata ramp_delay */
+ 		if (!di->regulator->constraints.ramp_delay) {
+@@ -726,6 +765,7 @@ static int fan53555_regulator_probe(struct i2c_client *client)
+ 	if (ret < 0)
+ 		return dev_err_probe(&client->dev, ret, "Failed to get chip ID!\n");
+ 
++	di->id1 = val;
+ 	di->chip_id = val & DIE_ID;
+ 	/* Get chip revision */
+ 	ret = regmap_read(regmap, FAN53555_ID2, &val);
+@@ -767,6 +807,9 @@ static const struct i2c_device_id fan53555_id[] = {
+ 	}, {
+ 		.name = "rk8602",
+ 		.driver_data = RK8602_VENDOR_ROCKCHIP
++	}, {
++		.name = "sym827-regulator",
++		.driver_data = FAN53555_VENDOR_SILERGY_SYM827
+ 	}, {
+ 		.name = "syr827",
+ 		.driver_data = FAN53555_VENDOR_SILERGY
+diff --git a/drivers/thermal/amazon_virtual_sensor_thermistor.c b/drivers/thermal/amazon_virtual_sensor_thermistor.c
+--- a/drivers/thermal/amazon_virtual_sensor_thermistor.c
++++ b/drivers/thermal/amazon_virtual_sensor_thermistor.c
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include <linux/iio/consumer.h>
++#include <linux/math64.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/of.h>
+@@ -14,6 +15,7 @@
+ 
+ #define GIZA_PULL_UP_OHM		39000
+ #define GIZA_CRITICAL_LOW_OHM		195652
++#define AP_NTC_100_CRITICAL_LOW_OHM	4251000
+ #define GIZA_PULL_UP_MV			1800
+ #define AMAZON_THERMISTOR_DMF		1000
+ 
+@@ -22,7 +24,7 @@ struct amazon_thermistor_point {
+ 	int resistance;
+ };
+ 
+-/* Giza table 7: Murata NCP15XH103F03RC. */
++/* Giza table 4: Murata NCP15XH103F03RC (10 kOhm @ 25 C, B = 3380 K). */
+ static const struct amazon_thermistor_point giza_table[] = {
+ 	{ -40, 188500 }, { -35, 144300 }, { -30, 111300 },
+ 	{ -25,  86560 }, { -20,  67790 }, { -15,  53460 },
+@@ -38,11 +40,47 @@ static const struct amazon_thermistor_point giza_table[] = {
+ 	{ 125,    534 },
+ };
+ 
++/* Stock MT8163 table 6: AP_NTC_100 (100 kOhm @ 25 C, B = 4250 K). */
++static const struct amazon_thermistor_point ap_ntc_100_table[] = {
++	{ -40, 4251000 }, { -35, 3005000 }, { -30, 2149000 },
++	{ -25, 1554000 }, { -20, 1135000 }, { -15,  837800 },
++	{ -10,  624100 }, {  -5,  469100 }, {   0,  355600 },
++	{   5,  271800 }, {  10,  209400 }, {  15,  162500 },
++	{  20,  127000 }, {  25,  100000 }, {  30,   79230 },
++	{  35,   63180 }, {  40,   50680 }, {  45,   40900 },
++	{  50,   33190 }, {  55,   27090 }, {  60,   22220 },
++	{  65,   18320 }, {  70,   15180 }, {  75,   12640 },
++	{  80,   10580 }, {  85,    8887 }, {  90,    7500 },
++	{  95,    6357 }, { 100,    5410 }, { 105,    4623 },
++	{ 110,    3965 }, { 115,    3415 }, { 120,    2951 },
++	{ 125,    2560 },
++};
++
++/* Stock MT8163 table 7: BTS_Temperature_Table7 (10 kOhm @ 25 C, B = 4250 K, Murata NCP15WF103F03RC). */
++static const struct amazon_thermistor_point bts_ntc_10_b4250_table[] = {
++	{ -40, 439712 }, { -35, 308860 }, { -30, 217923 },
++	{ -25, 158188 }, { -20, 115103 }, { -15,  84658 },
++	{ -10,  62899 }, {  -5,  47163 }, {   0,  35701 },
++	{   5,  27250 }, {  10,  20971 }, {  15,  16265 },
++	{  20,  12708 }, {  25,  10000 }, {  30,   7922 },
++	{  35,   6317 }, {  40,   5068 }, {  45,   4090 },
++	{  50,   3319 }, {  55,   2709 }, {  60,   2222 },
++	{  65,   1832 }, {  70,   1518 }, {  75,   1264 },
++	{  80,   1057 }, {  85,    887 }, {  90,    748 },
++	{  95,    634 }, { 100,    538 }, { 105,    459 },
++	{ 110,    393 }, { 115,    338 }, { 120,    292 },
++	{ 125,    252 },
++};
++
+ struct amazon_thermistor {
+ 	struct device *dev;
+ 	struct iio_channel *channel;
+ 	struct thermal_zone_device *tzd;
+ 	struct mutex params_lock;
++	const struct amazon_thermistor_point *table;
++	size_t table_size;
++	u32 pull_up_ohm;
++	u32 critical_low_ohm;
+ 	int offset;
+ 	int alpha;
+ 	int weight;
+@@ -51,35 +89,37 @@ struct amazon_thermistor {
+ 	u32 logical_channel;
+ };
+ 
+-static int amazon_thermistor_resistance_to_temp(int resistance, int *temp_mc)
++static int amazon_thermistor_resistance_to_temp(
++	const struct amazon_thermistor *sensor, int resistance, int *temp_mc)
+ {
+-	int i;
+-	int temp;
++	const struct amazon_thermistor_point *table = sensor->table;
++	size_t table_size = sensor->table_size;
++	size_t i;
+ 
+-	if (resistance >= giza_table[0].resistance) {
+-		*temp_mc = giza_table[0].temp * 1000;
++	if (resistance >= table[0].resistance) {
++		*temp_mc = table[0].temp * 1000;
+ 		return 0;
+ 	}
+ 
+-	if (resistance <= giza_table[ARRAY_SIZE(giza_table) - 1].resistance) {
+-		*temp_mc = giza_table[ARRAY_SIZE(giza_table) - 1].temp * 1000;
++	if (resistance <= table[table_size - 1].resistance) {
++		*temp_mc = table[table_size - 1].temp * 1000;
+ 		return 0;
+ 	}
+ 
+-	for (i = 1; i < ARRAY_SIZE(giza_table); i++) {
+-		int resistance_hi = giza_table[i - 1].resistance;
+-		int resistance_lo = giza_table[i].resistance;
+-		int temp_hi = giza_table[i - 1].temp;
+-		int temp_lo = giza_table[i].temp;
++	for (i = 1; i < table_size; i++) {
++		int resistance_hi = table[i - 1].resistance;
++		int resistance_lo = table[i].resistance;
++		int temp_hi = table[i - 1].temp;
++		int temp_lo = table[i].temp;
+ 
+ 		if (resistance < resistance_lo)
+ 			continue;
+ 
+-		/* Keep the vendor table's integer-degree interpolation ABI. */
+-		temp = ((resistance - resistance_lo) * temp_hi +
+-			(resistance_hi - resistance) * temp_lo) /
+-		       (resistance_hi - resistance_lo);
+-		*temp_mc = temp * 1000;
++		/* Linearly interpolate in millicelsius across the 5 C step. */
++		*temp_mc = (int)div_s64(
++			((s64)(resistance - resistance_lo) * temp_hi +
++			 (s64)(resistance_hi - resistance) * temp_lo) * 1000,
++			resistance_hi - resistance_lo);
+ 		return 0;
+ 	}
+ 
+@@ -88,9 +128,9 @@ static int amazon_thermistor_resistance_to_temp(int resistance, int *temp_mc)
+ 
+ /*
+  * The true temperature at the thermistor, in millicelsius, straight off the
+- * NCP15XH103 curve. This is what the thermal framework is entitled to: a zone's
+- * temp is defined to be a temperature, and every generic consumer -- a trip
+- * point, a governor, the UI, someone with cat -- reads it as one.
++ * configured NTC curve. This is what the thermal framework is entitled to: a
++ * zone's temp is defined to be a temperature, and every generic consumer -- a
++ * trip point, a governor, the UI, someone with cat -- reads it as one.
+  */
+ static int amazon_thermistor_read_temp_raw(struct amazon_thermistor *sensor,
+ 					   int *temp)
+@@ -109,20 +149,23 @@ static int amazon_thermistor_read_temp_raw(struct amazon_thermistor *sensor,
+ 	if (mv < 0)
+ 		return -ERANGE;
+ 
+-	critical_mv = GIZA_CRITICAL_LOW_OHM * GIZA_PULL_UP_MV /
+-		      (GIZA_CRITICAL_LOW_OHM + GIZA_PULL_UP_OHM);
++	critical_mv = (int)div_u64((u64)sensor->critical_low_ohm *
++				   GIZA_PULL_UP_MV,
++				   sensor->critical_low_ohm +
++				   sensor->pull_up_ohm);
+ 
+ 	if (mv > critical_mv) {
+-		resistance = GIZA_CRITICAL_LOW_OHM;
++		resistance = sensor->critical_low_ohm;
+ 	} else {
+ 		if (mv >= GIZA_PULL_UP_MV)
+ 			return -ERANGE;
+ 
+-		resistance = GIZA_PULL_UP_OHM * mv /
+-			     (GIZA_PULL_UP_MV - mv);
++		resistance = (int)div_u64((u64)sensor->pull_up_ohm * mv,
++					  GIZA_PULL_UP_MV - mv);
+ 	}
+ 
+-	ret = amazon_thermistor_resistance_to_temp(resistance, &raw_temp);
++	ret = amazon_thermistor_resistance_to_temp(sensor, resistance,
++						   &raw_temp);
+ 	if (ret < 0)
+ 		return ret;
+ 
+@@ -265,13 +308,15 @@ static int amazon_thermistor_read_params(struct device *dev,
+ 					 struct amazon_thermistor *sensor)
+ {
+ 	const char *sign;
++	u32 ntc_table;
++	s32 svalue;
+ 	u32 value;
+ 	int ret;
+ 
+-	ret = of_property_read_u32(dev->of_node, "thermistor,offset", &value);
++	ret = of_property_read_s32(dev->of_node, "thermistor,offset", &svalue);
+ 	if (ret)
+ 		return ret;
+-	sensor->offset = value;
++	sensor->offset = svalue;
+ 
+ 	ret = of_property_read_string(dev->of_node, "thermistor,offset.sign",
+ 				      &sign);
+@@ -287,10 +332,10 @@ static int amazon_thermistor_read_params(struct device *dev,
+ 		return ret;
+ 	sensor->alpha = value;
+ 
+-	ret = of_property_read_u32(dev->of_node, "thermistor,weight", &value);
++	ret = of_property_read_s32(dev->of_node, "thermistor,weight", &svalue);
+ 	if (ret)
+ 		return ret;
+-	sensor->weight = value;
++	sensor->weight = svalue;
+ 
+ 	ret = of_property_read_u32(dev->of_node, "aux_channel_num",
+ 				   &sensor->logical_channel);
+@@ -299,6 +344,43 @@ static int amazon_thermistor_read_params(struct device *dev,
+ 	if (sensor->logical_channel > 2)
+ 		return -EINVAL;
+ 
++	sensor->pull_up_ohm = GIZA_PULL_UP_OHM;
++	if (of_property_present(dev->of_node, "pull-up-ohm")) {
++		ret = of_property_read_u32(dev->of_node, "pull-up-ohm",
++					   &sensor->pull_up_ohm);
++		if (ret || !sensor->pull_up_ohm)
++			return ret ? ret : -EINVAL;
++	}
++
++	sensor->table = giza_table;
++	sensor->table_size = ARRAY_SIZE(giza_table);
++	sensor->critical_low_ohm = GIZA_CRITICAL_LOW_OHM;
++	if (of_property_present(dev->of_node, "ntc-table")) {
++		ret = of_property_read_u32(dev->of_node, "ntc-table",
++					   &ntc_table);
++		if (ret)
++			return ret;
++		switch (ntc_table) {
++		case 4:
++			sensor->table = giza_table;
++			sensor->table_size = ARRAY_SIZE(giza_table);
++			sensor->critical_low_ohm = GIZA_CRITICAL_LOW_OHM;
++			break;
++		case 6:
++			sensor->table = ap_ntc_100_table;
++			sensor->table_size = ARRAY_SIZE(ap_ntc_100_table);
++			sensor->critical_low_ohm = AP_NTC_100_CRITICAL_LOW_OHM;
++			break;
++		case 7:
++			sensor->table = bts_ntc_10_b4250_table;
++			sensor->table_size = ARRAY_SIZE(bts_ntc_10_b4250_table);
++			sensor->critical_low_ohm = GIZA_CRITICAL_LOW_OHM;
++			break;
++		default:
++			return -EINVAL;
++		}
++	}
++
+ 	return 0;
+ }
+ 
+diff --git a/drivers/usb/musb/mediatek.c b/drivers/usb/musb/mediatek.c
+--- a/drivers/usb/musb/mediatek.c
++++ b/drivers/usb/musb/mediatek.c
+@@ -104,6 +104,7 @@ struct mtk_glue {
+ 	bool mode_pending;
+ 	bool mode_work_running;
+ 	bool synthetic_connection;
++	bool phy_powered;
+ };
+ 
+ #define MT8163_USB_PHY_BANK_OFFSET	0x800
+@@ -591,8 +592,10 @@ static int mtk_otg_switch_set(struct mtk_glue *glue, enum usb_role role)
+ 		musb->xceiv->otg->state = OTG_STATE_A_WAIT_BCON;
+ 		glue->phy_mode = PHY_MODE_USB_HOST;
+ 		new_role = USB_ROLE_HOST;
+-		if (glue->phy && glue->role == USB_ROLE_NONE)
++		if (glue->phy && !glue->phy_powered) {
+ 			phy_power_on(glue->phy);
++			glue->phy_powered = true;
++		}
+ 
+ 		/*
+ 		 * Configure the PHY for host *before* starting the session.
+@@ -693,21 +696,36 @@ static int mtk_otg_switch_set(struct mtk_glue *glue, enum usb_role role)
+ 		new_role = USB_ROLE_DEVICE;
+ 		devctl &= ~MUSB_DEVCTL_SESSION;
+ 		musb_writeb(musb->mregs, MUSB_DEVCTL, devctl);
+-		if (glue->phy && glue->role == USB_ROLE_NONE)
++		if (glue->phy && !glue->phy_powered) {
+ 			phy_power_on(glue->phy);
++			glue->phy_powered = true;
++		}
+ 
+ 		MUSB_DEV_MODE(musb);
+ 		mtk_musb_restore_gadget_pullup(musb);
+ 		break;
+ 	case USB_ROLE_NONE:
+ 		mt8163_musb_leave_host(glue);
+-		glue->phy_mode = PHY_MODE_USB_OTG;
+ 		new_role = USB_ROLE_NONE;
+ 		devctl &= ~MUSB_DEVCTL_SESSION;
+ 		musb_writeb(musb->mregs, MUSB_DEVCTL, devctl);
+-		if (glue->phy && glue->role != USB_ROLE_NONE)
+-			phy_power_off(glue->phy);
+-
++		if (musb->is_active || musb->softconnect ||
++		    musb->gadget_driver) {
++			musb->xceiv->otg->state = OTG_STATE_B_IDLE;
++			glue->phy_mode = PHY_MODE_USB_DEVICE;
++			if (glue->phy && !glue->phy_powered) {
++				phy_power_on(glue->phy);
++				glue->phy_powered = true;
++			}
++			MUSB_DEV_MODE(musb);
++			mtk_musb_restore_gadget_pullup(musb);
++		} else {
++			glue->phy_mode = PHY_MODE_USB_OTG;
++			if (glue->phy && glue->phy_powered) {
++				phy_power_off(glue->phy);
++				glue->phy_powered = false;
++			}
++		}
+ 		break;
+ 	default:
+ 		dev_err(glue->dev, "Invalid State\n");
+@@ -957,6 +975,7 @@ static int mtk_musb_init(struct musb *musb)
+ 		ret = phy_power_on(glue->phy);
+ 		if (ret)
+ 			goto err_phy_power_on;
++		glue->phy_powered = true;
+ 
+ 		phy_set_mode(glue->phy, glue->phy_mode);
+ 	}
+@@ -1030,7 +1049,10 @@ static int mtk_musb_exit(struct musb *musb)
+ 	if (musb->port_mode == MUSB_OTG)
+ 		mtk_otg_switch_exit(glue);
+ 	if (glue->phy) {
+-		phy_power_off(glue->phy);
++		if (glue->phy_powered) {
++			phy_power_off(glue->phy);
++			glue->phy_powered = false;
++		}
+ 		phy_exit(glue->phy);
+ 	}
+ 	clk_bulk_disable_unprepare(glue->data->num_clks, glue->clks);
+diff --git a/drivers/watchdog/mtk_wdt.c b/drivers/watchdog/mtk_wdt.c
+--- a/drivers/watchdog/mtk_wdt.c
++++ b/drivers/watchdog/mtk_wdt.c
+@@ -311,10 +311,11 @@ static int mtk_wdt_ping(struct watchdog_device *wdt_dev)
+ 	void __iomem *wdt_base = mtk_wdt->wdt_base;
+ 
+ 	iowrite32(WDT_RST_RELOAD, wdt_base + WDT_RST);
+-	pr_info_ratelimited("mtk-wdt 10007000.toprgu: keepalive ping mode=0x%x req_mode=0x%x req_irq=0x%x\n",
+-			    ioread32(wdt_base + WDT_MODE),
+-			    ioread32(wdt_base + MT8163_WDT_REQ_MODE),
+-			    ioread32(wdt_base + MT8163_WDT_REQ_IRQ_EN));
++	dev_dbg(wdt_dev->parent,
++		"keepalive ping mode=0x%x req_mode=0x%x req_irq=0x%x\n",
++		ioread32(wdt_base + WDT_MODE),
++		ioread32(wdt_base + MT8163_WDT_REQ_MODE),
++		ioread32(wdt_base + MT8163_WDT_REQ_IRQ_EN));
+ 
+ 	return 0;
+ }

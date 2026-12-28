@@ -1,0 +1,571 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: weddle <6379585+weddle@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 01:27:57 +0000
+Subject: [PATCH 3/5] wlan: mt8163_wlan: enable request_firmware loader and
+ silence hard-IRQ printk stalls
+
+- Re-enable Linux request_firmware() in kalFirmwareImageMapping() (gl_kal.c) ahead of legacy filp_open(/etc/firmware/...) fallback so WIFI_RAM_CODE_8163 loads cleanly from /lib/firmware without -ENOENT -> -EIO probe failures.
+- Demote routine ECHO_WLAN_HIF, hard-IRQ ECHO_WLAN_IRQ, and power-management UART printk floods to debug level, eliminating SPI/audio scheduling stalls during 84+ Mbps 5 GHz and 2.4 GHz PTA coexistence soaks.
+---
+diff --git a/conn_soc/drv_wlan/mt_wifi/wlan/nic/nic_pwr_mgt.c b/conn_soc/drv_wlan/mt_wifi/wlan/nic/nic_pwr_mgt.c
+--- a/conn_soc/drv_wlan/mt_wifi/wlan/nic/nic_pwr_mgt.c
++++ b/conn_soc/drv_wlan/mt_wifi/wlan/nic/nic_pwr_mgt.c
+@@ -330,13 +330,13 @@ BOOLEAN nicpmSetDriverOwn(IN P_ADAPTER_T prAdapter)
+ 
+ 	while (1) {
+ 		if (i == 0 || i == 1)
+-			pr_err("ECHO_WLAN_HIF: before WHLPCR read iter=%u base=%p cpu=%u jiffies=%lu irq=%u preempt=%x\n",
+-			       i, HifInfo->HifRegBaseAddr, raw_smp_processor_id(), jiffies,
+-			       irqs_disabled(), preempt_count());
++			pr_debug("ECHO_WLAN_HIF: before WHLPCR read iter=%u base=%p cpu=%u jiffies=%lu irq=%u preempt=%x\n",
++				 i, HifInfo->HifRegBaseAddr, raw_smp_processor_id(), jiffies,
++				 irqs_disabled(), preempt_count());
+ 		HAL_MCR_RD(prAdapter, MCR_WHLPCR, &u4RegValue);
+ 		if (i == 0 || i == 1)
+-			pr_err("ECHO_WLAN_HIF: after WHLPCR read iter=%u value=0x%08x cpu=%u jiffies=%lu\n",
+-			       i, u4RegValue, raw_smp_processor_id(), jiffies);
++			pr_debug("ECHO_WLAN_HIF: after WHLPCR read iter=%u value=0x%08x cpu=%u jiffies=%lu\n",
++				 i, u4RegValue, raw_smp_processor_id(), jiffies);
+ 
+ 		if (u4RegValue & WHLPCR_FW_OWN_REQ_SET) {
+ 			prAdapter->fgIsFwOwn = FALSE;
+@@ -359,13 +359,13 @@ BOOLEAN nicpmSetDriverOwn(IN P_ADAPTER_T prAdapter)
+ 		if ((i & (LP_OWN_BACK_CLR_OWN_ITERATION - 1)) == 0) {
+ 			/* Software get LP ownership - per 256 iterations. */
+ 			if (i == 0)
+-				pr_err("ECHO_WLAN_HIF: before WHLPCR own-clear write value=0x%08lx base=%p cpu=%u jiffies=%lu\n",
+-				       (unsigned long)WHLPCR_FW_OWN_REQ_CLR,
+-				       HifInfo->HifRegBaseAddr, raw_smp_processor_id(), jiffies);
++				pr_debug("ECHO_WLAN_HIF: before WHLPCR own-clear write value=0x%08lx base=%p cpu=%u jiffies=%lu\n",
++					 (unsigned long)WHLPCR_FW_OWN_REQ_CLR,
++					 HifInfo->HifRegBaseAddr, raw_smp_processor_id(), jiffies);
+ 			HAL_MCR_WR(prAdapter, MCR_WHLPCR, WHLPCR_FW_OWN_REQ_CLR);
+ 			if (i == 0)
+-				pr_err("ECHO_WLAN_HIF: after WHLPCR own-clear write cpu=%u jiffies=%lu\n",
+-				       raw_smp_processor_id(), jiffies);
++				pr_debug("ECHO_WLAN_HIF: after WHLPCR own-clear write cpu=%u jiffies=%lu\n",
++					 raw_smp_processor_id(), jiffies);
+ 		}
+ 
+ 		/* Delay for LP engine to complete its operation. */
+diff --git a/conn_soc/drv_wlan/mt_wifi/wlan/os/linux/gl_init.c b/conn_soc/drv_wlan/mt_wifi/wlan/os/linux/gl_init.c
+--- a/conn_soc/drv_wlan/mt_wifi/wlan/os/linux/gl_init.c
++++ b/conn_soc/drv_wlan/mt_wifi/wlan/os/linux/gl_init.c
+@@ -1688,7 +1688,7 @@ unsigned int _cfg80211_classify8021d(struct sk_buff *skb)
+ 
+ static const UINT_16 au16Wlan1dToQueueIdx[8] = { 1, 0, 0, 1, 2, 2, 3, 3 };
+ 
+-static UINT_16 wlanSelectQueue(struct net_device *dev, struct sk_buff *skb,
++static __maybe_unused UINT_16 wlanSelectQueue(struct net_device *dev, struct sk_buff *skb,
+ 				void *accel_priv, select_queue_fallback_t fallback)
+ {
+ 	skb->priority = _cfg80211_classify8021d(skb);
+@@ -2955,6 +2955,10 @@ static struct wireless_dev *wlanNetCreate(PVOID pvData)
+ 		has been freed. */
+ 	/*set_wiphy_dev(prWdev->wiphy, prDev);*/
+ 
++	/* Restore wiphy band pointers in case a prior probe cleared 5GHz. */
++	prWdev->wiphy->bands[IEEE80211_BAND_2GHZ] = &mtk_band_2ghz;
++	prWdev->wiphy->bands[IEEE80211_BAND_5GHZ] = &mtk_band_5ghz;
++
+ #if !CFG_SUPPORT_PERSIST_NETDEV
+ 	/* 4 <3> Initial Glue structure */
+ 	prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(prWdev->wiphy);
+@@ -3000,6 +3004,7 @@ static struct wireless_dev *wlanNetCreate(PVOID pvData)
+ 	/*SET_NETDEV_DEV(prGlueInfo->prDevHandler, wiphy_dev(prWdev->wiphy));*/
+ 	SET_NETDEV_DEV(prGlueInfo->prDevHandler, prDev);
+ #else /* CFG_SUPPORT_PERSIST_NETDEV */
++	prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(prWdev->wiphy);
+ 	prGlueInfo->prDevHandler = gprWdev->netdev;
+ #endif /* CFG_SUPPORT_PERSIST_NETDEV */
+ 
+@@ -3050,9 +3055,18 @@ static struct wireless_dev *wlanNetCreate(PVOID pvData)
+ 
+ 	if (!prGlueInfo->prAdapter) {
+ 		DBGLOG(INIT, ERROR, "Allocating memory to adapter failed\n");
++		kalCancelTimer(prGlueInfo);
++		glClearHifInfo(prGlueInfo);
++#if !CFG_SUPPORT_PERSIST_NETDEV
++		if (prWdev->netdev != NULL) {
++			free_netdev(prWdev->netdev);
++			prWdev->netdev = NULL;
++		}
++		prGlueInfo->prDevHandler = NULL;
++#endif
+ 		return NULL;
+ 	}
+-	KAL_WAKE_LOCK_INIT(prAdapter, &prGlueInfo->rAhbIsrWakeLock, "WLAN AHB ISR");
++	KAL_WAKE_LOCK_INIT(prGlueInfo->prAdapter, &prGlueInfo->rAhbIsrWakeLock, "WLAN AHB ISR");
+ #if CFG_SUPPORT_PERSIST_NETDEV
+ 	dev_open(prGlueInfo->prDevHandler);
+ 	netif_carrier_off(prGlueInfo->prDevHandler);
+@@ -3098,7 +3112,13 @@ static VOID wlanNetDestroy(struct wireless_dev *prWdev)
+ 	dev_close(prGlueInfo->prDevHandler);
+ #else
+ 	/* Free net_device and private data prGlueInfo, which are allocated by alloc_netdev(). */
+-	free_netdev(prWdev->netdev);
++	if (prWdev->netdev != NULL) {
++		if (gPrDev == prWdev->netdev)
++			gPrDev = NULL;
++		free_netdev(prWdev->netdev);
++		prWdev->netdev = NULL;
++	}
++	prGlueInfo->prDevHandler = NULL;
+ #endif
+ 
+ }				/* end of wlanNetDestroy() */
+@@ -3156,8 +3176,7 @@ void wlanHandleSystemSuspend(void)
+ 
+ 	/* <3> get the IPv4 address */
+ 	if (!prDev || !(prDev->ip_ptr) ||
+-	    !((struct in_device *)(prDev->ip_ptr))->ifa_list ||
+-	    !(&(((struct in_device *)(prDev->ip_ptr))->ifa_list->ifa_local))) {
++	    !((struct in_device *)(prDev->ip_ptr))->ifa_list) {
+ 		DBGLOG(INIT, INFO, "ip is not available.\n");
+ 		goto notify_suspend;
+ 	}
+@@ -3338,8 +3357,7 @@ void wlanHandleSystemResume(void)
+ 
+ 	/* <2> get the IPv4 address */
+ 	if (!(prDev->ip_ptr) ||
+-	    !((struct in_device *)(prDev->ip_ptr))->ifa_list ||
+-	    !(&(((struct in_device *)(prDev->ip_ptr))->ifa_list->ifa_local))) {
++	    !((struct in_device *)(prDev->ip_ptr))->ifa_list) {
+ 		DBGLOG(INIT, INFO, "ip is not available.\n");
+ 		goto notify_resume;
+ 	}
+@@ -3798,6 +3816,9 @@ static INT_32 wlanProbe(PVOID pvData)
+ 	P_ADAPTER_T prAdapter = NULL;
+ 	INT_32 i4Status = 0;
+ 	BOOLEAN bRet = FALSE;
++	BOOLEAN fgBusInited = FALSE;
++	BOOLEAN fgIrqRegistered = FALSE;
++	BOOLEAN fgAdapterStarted = FALSE;
+ 
+ 	do {
+ 		/* 4 <1> Initialize the IO port of the interface */
+@@ -3815,6 +3836,8 @@ static INT_32 wlanProbe(PVOID pvData)
+ 			i4Status = -EIO;
+ 			break;
+ 		}
++		fgBusInited = TRUE;
++
+ 		/* 4 <2> Create network device, Adapter, KalInfo, prDevHandler(netdev) */
+ 		prWdev = wlanNetCreate(pvData);
+ 		if (prWdev == NULL) {
+@@ -3839,6 +3862,7 @@ static INT_32 wlanProbe(PVOID pvData)
+ 			DBGLOG(INIT, ERROR, "wlanProbe: Set IRQ error\n");
+ 			break;
+ 		}
++		fgIrqRegistered = TRUE;
+ 
+ 		prGlueInfo->i4DevIdx = i4DevIdx;
+ 
+@@ -3949,6 +3973,8 @@ static INT_32 wlanProbe(PVOID pvData)
+ 				if (wlanAdapterStart(prAdapter, prRegInfo, prFwBuffer,
+ 					u4FwSize) != WLAN_STATUS_SUCCESS) {
+ 					i4Status = -EIO;
++				} else {
++					fgAdapterStarted = TRUE;
+ 				}
+ 				pr_err("ECHO_WLAN_STAGE: 141 exit wlanAdapterStart status=%d cpu=%u jiffies=%lu\n",
+ 				       i4Status, raw_smp_processor_id(), jiffies);
+@@ -3994,12 +4020,19 @@ bailout:
+ 			i4Status = -EIO;
+ 			break;
+ 		}
++		fgAdapterStarted = TRUE;
+ #endif
+ 		if (FALSE == prAdapter->fgEnable5GBand)
+ 			prWdev->wiphy->bands[IEEE80211_BAND_5GHZ] = NULL;
+ 
+-		prGlueInfo->main_thread = kthread_run(tx_thread, prGlueInfo->prDevHandler, "tx_thread");
+ 		g_u4HaltFlag = 0;
++		prGlueInfo->main_thread = kthread_run(tx_thread, prGlueInfo->prDevHandler, "tx_thread");
++		if (IS_ERR(prGlueInfo->main_thread)) {
++			i4Status = (INT_32) PTR_ERR(prGlueInfo->main_thread);
++			prGlueInfo->main_thread = NULL;
++			DBGLOG(INIT, ERROR, "wlanProbe: kthread_run tx_thread fail (%d)\n", i4Status);
++			break;
++		}
+ #if CFG_SUPPORT_ROAMING_ENC
+ 		/* adjust roaming threshold */
+ 		{
+@@ -4123,9 +4156,55 @@ bailout:
+ 	} while (FALSE);
+ 
+ 	if (i4Status != WLAN_STATUS_SUCCESS) {
+-		KAL_WAKE_LOCK_DESTROY(prGlueInfo->prAdapter, &prGlueInfo->rAhbIsrWakeLock);
+-		if (prWdev != NULL)
+-			glBusFreeIrq(prWdev->netdev, *((P_GLUE_INFO_T *) netdev_priv(prWdev->netdev)));
++		/* When probe fails before wlanNetRegister() succeeds, u4WlanDevNum
++		 * is still 0 so wlanRemove() returns early without unwinding any
++		 * probe-time allocations. Clean up all initialized resources here;
++		 * if u4WlanDevNum > 0, pfWlanRemove() in HifAhbProbe() handles the
++		 * registered-device teardown without double-freeing IRQ/netdev.
++		 */
++		if (u4WlanDevNum == 0) {
++			if (prGlueInfo != NULL) {
++				if (fgAdapterStarted && prGlueInfo->prAdapter != NULL)
++					wlanReleasePendingOid(prGlueInfo->prAdapter, 0);
++
++				if (fgIrqRegistered && prWdev != NULL && prWdev->netdev != NULL) {
++					glBusFreeIrq(prWdev->netdev,
++						     *((P_GLUE_INFO_T *) netdev_priv(prWdev->netdev)));
++					fgIrqRegistered = FALSE;
++				}
++
++				if (prGlueInfo->main_thread != NULL && !IS_ERR(prGlueInfo->main_thread)) {
++					g_u4HaltFlag = 1;
++					set_bit(GLUE_FLAG_HALT_BIT, &prGlueInfo->ulFlag);
++					wake_up_interruptible(&prGlueInfo->waitq);
++					wait_for_completion(&prGlueInfo->rHaltComp);
++					prGlueInfo->main_thread = NULL;
++				}
++
++				if (fgAdapterStarted && prGlueInfo->prAdapter != NULL) {
++					KAL_WAKE_LOCK_DESTROY(prGlueInfo->prAdapter,
++							      &prGlueInfo->prAdapter->rTxThreadWakeLock);
++					glResetHif(prGlueInfo);
++					wlanAdapterStop(prGlueInfo->prAdapter);
++					fgAdapterStarted = FALSE;
++				}
++
++				KAL_WAKE_LOCK_DESTROY(prGlueInfo->prAdapter,
++						      &prGlueInfo->rAhbIsrWakeLock);
++			}
++
++			if (fgBusInited) {
++				glBusRelease((prWdev != NULL) ? prWdev->netdev : NULL);
++				fgBusInited = FALSE;
++			}
++
++			gPrDev = NULL;
++
++			if (prWdev != NULL) {
++				wlanNetDestroy(prWdev);
++				prWdev = NULL;
++			}
++		}
+ 	}
+ #if CFG_ENABLE_WIFI_DIRECT
+ 	{
+@@ -4141,10 +4220,12 @@ bailout:
+ 		kalIndicateAgpsNotify(prAdapter, AGPS_EVENT_WLAN_ON, NULL, 0);
+ #endif
+ #if (CFG_SUPPORT_MET_PROFILING == 1)
+-	DBGLOG(INIT, TRACE, "init MET procfs...\n");
+-	i4Status = kalMetInitProcfs(prGlueInfo);
+-	if (i4Status < 0)
+-		DBGLOG(INIT, ERROR, "wlanProbe: init MET procfs failed\n");
++	if (i4Status == WLAN_STATUS_SUCCESS) {
++		DBGLOG(INIT, TRACE, "init MET procfs...\n");
++		i4Status = kalMetInitProcfs(prGlueInfo);
++		if (i4Status < 0)
++			DBGLOG(INIT, ERROR, "wlanProbe: init MET procfs failed\n");
++	}
+ #endif
+ 	DBGLOG(INIT, TRACE, "wlanProbe final i4Status=%d\n", i4Status);
+ 	pr_err("ECHO_RET: wlanProbe final i4Status=%d\n", i4Status);
+diff --git a/conn_soc/drv_wlan/mt_wifi/wlan/os/linux/gl_kal.c b/conn_soc/drv_wlan/mt_wifi/wlan/os/linux/gl_kal.c
+--- a/conn_soc/drv_wlan/mt_wifi/wlan/os/linux/gl_kal.c
++++ b/conn_soc/drv_wlan/mt_wifi/wlan/os/linux/gl_kal.c
+@@ -789,7 +789,7 @@ static struct file *filp;
+ /*----------------------------------------------------------------------------*/
+ WLAN_STATUS kalFirmwareOpen(IN P_GLUE_INFO_T prGlueInfo)
+ {
+-	UINT_8 aucFilePath[50];
++	UINT_8 aucFilePath[64];
+ 
+ 	/* FIX ME: since we don't have hotplug script in the filesystem
+ 	 * , so the request_firmware() KAPI can not work properly
+@@ -797,6 +797,8 @@ WLAN_STATUS kalFirmwareOpen(IN P_GLUE_INFO_T prGlueInfo)
+ 
+ 	ASSERT(prGlueInfo);
+ 
++	kalMemZero(aucFilePath, sizeof(aucFilePath));
++
+ 	/* open the fw file */
+ #if defined(MT6620) & CFG_MULTI_ECOVER_SUPPORT
+ 	switch (mtk_wcn_wmt_hwver_get()) {
+@@ -805,12 +807,32 @@ WLAN_STATUS kalFirmwareOpen(IN P_GLUE_INFO_T prGlueInfo)
+ 	case WMTHWVER_MT6620_E3:
+ 	case WMTHWVER_MT6620_E4:
+ 	case WMTHWVER_MT6620_E5:
+-		filp = filp_open("/etc/firmware/" CFG_FW_FILENAME, O_RDONLY, 0);
++		kalMemCopy(aucFilePath, "/etc/firmware/" CFG_FW_FILENAME,
++			   strlen("/etc/firmware/" CFG_FW_FILENAME));
++		filp = filp_open((const char *)aucFilePath, O_RDONLY, 0);
++		if (IS_ERR(filp)) {
++			DBGLOG(INIT, WARN, "Open FW image: %s failed (%ld), trying /lib/firmware fallback\n",
++			       aucFilePath, PTR_ERR(filp));
++			kalMemZero(aucFilePath, sizeof(aucFilePath));
++			kalMemCopy(aucFilePath, "/lib/firmware/" CFG_FW_FILENAME,
++				   strlen("/lib/firmware/" CFG_FW_FILENAME));
++			filp = filp_open((const char *)aucFilePath, O_RDONLY, 0);
++		}
+ 		break;
+ 
+ 	case WMTHWVER_MT6620_E6:
+ 	default:
+-		filp = filp_open("/etc/firmware/" CFG_FW_FILENAME "_E6", O_RDONLY, 0);
++		kalMemCopy(aucFilePath, "/etc/firmware/" CFG_FW_FILENAME "_E6",
++			   strlen("/etc/firmware/" CFG_FW_FILENAME "_E6"));
++		filp = filp_open((const char *)aucFilePath, O_RDONLY, 0);
++		if (IS_ERR(filp)) {
++			DBGLOG(INIT, WARN, "Open FW image: %s failed (%ld), trying /lib/firmware fallback\n",
++			       aucFilePath, PTR_ERR(filp));
++			kalMemZero(aucFilePath, sizeof(aucFilePath));
++			kalMemCopy(aucFilePath, "/lib/firmware/" CFG_FW_FILENAME "_E6",
++				   strlen("/lib/firmware/" CFG_FW_FILENAME "_E6"));
++			filp = filp_open((const char *)aucFilePath, O_RDONLY, 0);
++		}
+ 		break;
+ 	}
+ #elif defined(MT6628)
+@@ -819,7 +841,7 @@ WLAN_STATUS kalFirmwareOpen(IN P_GLUE_INFO_T prGlueInfo)
+ #if 0				/* new wifi ram code mechanism, waiting firmware ready, then we can enable these code */
+ 	kalMemZero(aucFilePath, sizeof(aucFilePath));
+ 	kalMemCopy(aucFilePath, "/etc/firmware/" CFG_FW_FILENAME "_AD", sizeof("/etc/firmware/" CFG_FW_FILENAME "_AD"));
+-	filp = filp_open(aucFilePath, O_RDONLY, 0);
++	filp = filp_open((const char *)aucFilePath, O_RDONLY, 0);
+ 	if (!IS_ERR(filp))
+ 		goto open_success;
+ #endif
+@@ -828,19 +850,74 @@ WLAN_STATUS kalFirmwareOpen(IN P_GLUE_INFO_T prGlueInfo)
+ 	glGetChipInfo(prGlueInfo, &aucFilePath[strlen("/etc/firmware/" CFG_FW_FILENAME "_")]);
+ 
+ 	DBGLOG(INIT, INFO, "open file: %s\n", aucFilePath);
++	filp = filp_open((const char *)aucFilePath, O_RDONLY, 0);
++
++	if (IS_ERR(filp)) {
++		DBGLOG(INIT, WARN, "Open FW image: %s failed (%ld), trying /lib/firmware fallback\n",
++		       aucFilePath, PTR_ERR(filp));
++		kalMemZero(aucFilePath, sizeof(aucFilePath));
++		kalMemCopy(aucFilePath, "/lib/firmware/" CFG_FW_FILENAME "_",
++			   strlen("/lib/firmware/" CFG_FW_FILENAME "_"));
++		glGetChipInfo(prGlueInfo, &aucFilePath[strlen("/lib/firmware/" CFG_FW_FILENAME "_")]);
++
++		DBGLOG(INIT, INFO, "open file: %s\n", aucFilePath);
++		filp = filp_open((const char *)aucFilePath, O_RDONLY, 0);
++	}
++
++	if (IS_ERR(filp) &&
++	    kalStrCmp((const char *)aucFilePath, "/lib/firmware/" CFG_FW_FILENAME "_8163") != 0) {
++		DBGLOG(INIT, WARN, "Open FW image: %s failed (%ld), trying _8163 fallback\n",
++		       aucFilePath, PTR_ERR(filp));
++		kalMemZero(aucFilePath, sizeof(aucFilePath));
++		kalMemCopy(aucFilePath, "/lib/firmware/" CFG_FW_FILENAME "_8163",
++			   strlen("/lib/firmware/" CFG_FW_FILENAME "_8163"));
+ 
+-	filp = filp_open(aucFilePath, O_RDONLY, 0);
++		DBGLOG(INIT, INFO, "open file: %s\n", aucFilePath);
++		filp = filp_open((const char *)aucFilePath, O_RDONLY, 0);
++	}
++
++	if (IS_ERR(filp)) {
++		DBGLOG(INIT, WARN, "Open FW image: %s failed (%ld), trying base fallback\n",
++		       aucFilePath, PTR_ERR(filp));
++		kalMemZero(aucFilePath, sizeof(aucFilePath));
++		kalMemCopy(aucFilePath, "/lib/firmware/" CFG_FW_FILENAME,
++			   strlen("/lib/firmware/" CFG_FW_FILENAME));
++
++		DBGLOG(INIT, INFO, "open file: %s\n", aucFilePath);
++		filp = filp_open((const char *)aucFilePath, O_RDONLY, 0);
++	}
+ #else
+-	filp = filp_open("/etc/firmware/" CFG_FW_FILENAME, O_RDONLY, 0);
++	kalMemCopy(aucFilePath, "/etc/firmware/" CFG_FW_FILENAME,
++		   strlen("/etc/firmware/" CFG_FW_FILENAME));
++	filp = filp_open((const char *)aucFilePath, O_RDONLY, 0);
++
++	if (IS_ERR(filp)) {
++		DBGLOG(INIT, WARN, "Open FW image: %s failed (%ld), trying /lib/firmware fallback\n",
++		       aucFilePath, PTR_ERR(filp));
++		kalMemZero(aucFilePath, sizeof(aucFilePath));
++		kalMemCopy(aucFilePath, "/lib/firmware/" CFG_FW_FILENAME "_8163",
++			   strlen("/lib/firmware/" CFG_FW_FILENAME "_8163"));
++		filp = filp_open((const char *)aucFilePath, O_RDONLY, 0);
++	}
++
++	if (IS_ERR(filp)) {
++		DBGLOG(INIT, WARN, "Open FW image: %s failed (%ld), trying base fallback\n",
++		       aucFilePath, PTR_ERR(filp));
++		kalMemZero(aucFilePath, sizeof(aucFilePath));
++		kalMemCopy(aucFilePath, "/lib/firmware/" CFG_FW_FILENAME,
++			   strlen("/lib/firmware/" CFG_FW_FILENAME));
++		filp = filp_open((const char *)aucFilePath, O_RDONLY, 0);
++	}
+ #endif
+ 	if (IS_ERR(filp)) {
+-		DBGLOG(INIT, ERROR, "Open FW image: %s failed\n", CFG_FW_FILENAME);
++		DBGLOG(INIT, ERROR, "Open FW image: %s failed (%ld)\n", aucFilePath, PTR_ERR(filp));
++		filp = NULL;
+ 		goto error_open;
+ 	}
+ #if 0
+ open_success:
+ #endif
+-	DBGLOG(INIT, TRACE, "Open FW image: %s done\n", CFG_FW_FILENAME);
++	DBGLOG(INIT, STATE, "Open FW image: %s done\n", aucFilePath);
+ 	return WLAN_STATUS_SUCCESS;
+ 
+ error_open:
+@@ -887,6 +964,8 @@ WLAN_STATUS kalFirmwareClose(IN P_GLUE_INFO_T prGlueInfo)
+ /*----------------------------------------------------------------------------*/
+ WLAN_STATUS kalFirmwareLoad(IN P_GLUE_INFO_T prGlueInfo, OUT PVOID prBuf, IN UINT_32 u4Offset, OUT PUINT_32 pu4Size)
+ {
++	ssize_t r;
++
+ 	ASSERT(prGlueInfo);
+ 	ASSERT(pu4Size);
+ 	ASSERT(prBuf);
+@@ -894,12 +973,16 @@ WLAN_STATUS kalFirmwareLoad(IN P_GLUE_INFO_T prGlueInfo, OUT PVOID prBuf, IN UIN
+ 	/* l = filp->f_path.dentry->d_inode->i_size; */
+ 
+ 	/* the object must have a read method */
+-	if ((filp == NULL) || IS_ERR(filp)) {
++	if ((filp == NULL) || IS_ERR(filp) || (prBuf == NULL) || (pu4Size == NULL))
++		goto error_read;
++
++	filp->f_pos = u4Offset;
++	r = kernel_read(filp, prBuf, *pu4Size, &filp->f_pos);
++	if (r < 0 || (UINT_32)r != *pu4Size) {
++		DBGLOG(INIT, ERROR, "kalFirmwareLoad short/error read (%zd != %u)\n", r, *pu4Size);
+ 		goto error_read;
+-	} else {
+-		filp->f_pos = u4Offset;
+-		*pu4Size = kernel_read(filp, prBuf, *pu4Size, &filp->f_pos);
+ 	}
++	*pu4Size = (UINT_32)r;
+ 
+ 	return WLAN_STATUS_SUCCESS;
+ 
+@@ -962,8 +1045,18 @@ PVOID kalFirmwareImageMapping(IN P_GLUE_INFO_T prGlueInfo, OUT PPVOID ppvMapFile
+ 
+ 		/* <2> Query firmare size */
+ 		kalFirmwareSize(prGlueInfo, &u4FwSize);
++		if (u4FwSize == 0) {
++			kalFirmwareClose(prGlueInfo);
++			DBGLOG(INIT, ERROR, "kalFirmwareSize returned 0!\n");
++			break;
++		}
+ 		/* <3> Use vmalloc for allocating large memory trunk */
+ 		prFwBuffer = vmalloc(ALIGN_4(u4FwSize));
++		if (prFwBuffer == NULL) {
++			kalFirmwareClose(prGlueInfo);
++			DBGLOG(INIT, ERROR, "vmalloc(%u) failed for FW image!\n", ALIGN_4(u4FwSize));
++			break;
++		}
+ 		/* <4> Load image binary into buffer */
+ 		if (kalFirmwareLoad(prGlueInfo, prFwBuffer, 0, &u4FwSize) != WLAN_STATUS_SUCCESS) {
+ 			vfree(prFwBuffer);
+diff --git a/conn_soc/drv_wlan/mt_wifi/wlan/os/linux/hif/ahb/ahb.c b/conn_soc/drv_wlan/mt_wifi/wlan/os/linux/hif/ahb/ahb.c
+--- a/conn_soc/drv_wlan/mt_wifi/wlan/os/linux/hif/ahb/ahb.c
++++ b/conn_soc/drv_wlan/mt_wifi/wlan/os/linux/hif/ahb/ahb.c
+@@ -609,11 +609,11 @@ VOID glSetHifInfo(GLUE_INFO_T *GlueInfo, ULONG ulCookie)
+ 	HifInfo->DmaOps = NULL;
+ 
+ 	/* read chip ID */
+-	pr_err("ECHO_WLAN_HIF: before WCIR read base=%p cpu=%u jiffies=%lu\n",
+-	       HifInfo->HifRegBaseAddr, raw_smp_processor_id(), jiffies);
++	pr_debug("ECHO_WLAN_HIF: before WCIR read base=%p cpu=%u jiffies=%lu\n",
++		 HifInfo->HifRegBaseAddr, raw_smp_processor_id(), jiffies);
+ 	HifInfo->ChipID = HIF_REG_READL(HifInfo, MCR_WCIR) & 0xFFFF;
+-	pr_err("ECHO_WLAN_HIF: after WCIR read value=0x%04x cpu=%u jiffies=%lu\n",
+-	       HifInfo->ChipID, raw_smp_processor_id(), jiffies);
++	pr_debug("ECHO_WLAN_HIF: after WCIR read value=0x%04x cpu=%u jiffies=%lu\n",
++		 HifInfo->ChipID, raw_smp_processor_id(), jiffies);
+ 	if (HifInfo->ChipID == 0x0321 || HifInfo->ChipID == 0x0335 || HifInfo->ChipID == 0x0337)
+ 		HifInfo->ChipID = 0x6735;	/* Denali ChipID transition */
+ 	if (HifInfo->ChipID == 0x0326)
+@@ -633,8 +633,8 @@ VOID glSetHifInfo(GLUE_INFO_T *GlueInfo, ULONG ulCookie)
+ 			DBGLOG(INIT, ERROR, "[WiFi/HIF][CCF]hold HIF clk_wifi_dma failed: %d\n", clk_ret);
+ 		} else {
+ 			HifInfo->fgWifiDmaClkHeld = TRUE;
+-			pr_err("ECHO_WLAN_HIF: held wifi-dma clock rate=%lu\n",
+-			       clk_get_rate(HifInfo->clk_wifi_dma));
++			pr_debug("ECHO_WLAN_HIF: held wifi-dma clock rate=%lu\n",
++				 clk_get_rate(HifInfo->clk_wifi_dma));
+ 		}
+ 	}
+ 	DBGLOG(INIT, TRACE, "[WiFi/HIF][CCF]HIF clk_wifi_dma=0x%p\n", HifInfo->clk_wifi_dma);
+@@ -696,12 +696,21 @@ VOID glClearHifInfo(GLUE_INFO_T *GlueInfo)
+ 	if (GlueInfo->rHifInfo.fgWifiDmaClkHeld == TRUE) {
+ 		clk_disable_unprepare(GlueInfo->rHifInfo.clk_wifi_dma);
+ 		GlueInfo->rHifInfo.fgWifiDmaClkHeld = FALSE;
+-		pr_err("ECHO_WLAN_HIF: released wifi-dma clock\n");
++		pr_debug("ECHO_WLAN_HIF: released wifi-dma clock\n");
+ 	}
+ #endif
+-	iounmap(GlueInfo->rHifInfo.HifRegBaseAddr);
+-	iounmap(GlueInfo->rHifInfo.DmaRegBaseAddr);
+-	iounmap(GlueInfo->rHifInfo.McuRegBaseAddr);
++	if (GlueInfo->rHifInfo.HifRegBaseAddr != NULL) {
++		iounmap(GlueInfo->rHifInfo.HifRegBaseAddr);
++		GlueInfo->rHifInfo.HifRegBaseAddr = NULL;
++	}
++	if (GlueInfo->rHifInfo.DmaRegBaseAddr != NULL) {
++		iounmap(GlueInfo->rHifInfo.DmaRegBaseAddr);
++		GlueInfo->rHifInfo.DmaRegBaseAddr = NULL;
++	}
++	if (GlueInfo->rHifInfo.McuRegBaseAddr != NULL) {
++		iounmap(GlueInfo->rHifInfo.McuRegBaseAddr);
++		GlueInfo->rHifInfo.McuRegBaseAddr = NULL;
++	}
+ 	return;
+ 
+ }				/* end of glClearHifInfo() */
+@@ -1662,8 +1671,8 @@ static irqreturn_t HifAhbISR(IN int Irq, IN void *Arg)
+ 	/* Init */
+ 	IsrCnt++;
+ 	if (IsrCnt <= 5 || (IsrCnt % 1000) == 0)
+-		pr_err("ECHO_WLAN_IRQ: enter count=%u irq=%d cpu=%u jiffies=%lu\n",
+-		       IsrCnt, Irq, raw_smp_processor_id(), jiffies);
++		pr_debug("ECHO_WLAN_IRQ: enter count=%u irq=%d cpu=%u jiffies=%lu\n",
++			 IsrCnt, Irq, raw_smp_processor_id(), jiffies);
+ 	ASSERT(prNetDevice);
+ 	GlueInfo = *((P_GLUE_INFO_T *) netdev_priv(prNetDevice));
+ 	ASSERT(GlueInfo);
+@@ -1682,8 +1691,8 @@ static irqreturn_t HifAhbISR(IN int Irq, IN void *Arg)
+ 
+ 	HIF_REG_WRITEL(HifInfo, MCR_WHLPCR, WHLPCR_INT_EN_CLR);
+ 	if (IsrCnt <= 5 || (IsrCnt % 1000) == 0)
+-		pr_err("ECHO_WLAN_IRQ: after INT_EN_CLR count=%u cpu=%u jiffies=%lu\n",
+-		       IsrCnt, raw_smp_processor_id(), jiffies);
++		pr_debug("ECHO_WLAN_IRQ: after INT_EN_CLR count=%u cpu=%u jiffies=%lu\n",
++			 IsrCnt, raw_smp_processor_id(), jiffies);
+ 
+ #if 0
+ 	wlanISR(GlueInfo->prAdapter, TRUE);
+@@ -1832,6 +1841,30 @@ static int HifAhbProbe(VOID)
+ 		pr_err("ECHO_RET: pfWlanProbe failure, invoking remove cpu=%u jiffies=%lu\n",
+ 		       raw_smp_processor_id(), jiffies);
+ 		pfWlanRemove();
++#ifdef CONFIG_MTK_PMIC_MT6397
++#if defined(CONFIG_MTK_CLKMGR)
++#ifdef MTK_EXTERNAL_LDO
++		mt_set_gpio_mode(GPIO51, GPIO_MODE_04);
++		mt_set_gpio_dir(GPIO51, GPIO_DIR_OUT);
++		mt_set_gpio_pull_enable(GPIO51, GPIO_PULL_ENABLE);
++		mt_set_gpio_pull_select(GPIO51, GPIO_PULL_DOWN);
++#elif defined(MTK_ALPS_BOX_SUPPORT)
++		mt_set_gpio_mode(GPIO89, GPIO_MODE_04);
++		mt_set_gpio_dir(GPIO89, GPIO_DIR_OUT);
++		mt_set_gpio_pull_enable(GPIO89, GPIO_PULL_ENABLE);
++		mt_set_gpio_pull_select(GPIO89, GPIO_PULL_DOWN);
++#else
++		hwPowerDown(MT65XX_POWER_LDO_VGP4, "WLAN");
++#endif
++#endif
++#else
++#ifdef CONFIG_OF		/*for MT6752 */
++		mtk_wcn_consys_hw_wifi_paldo_ctrl(0);	/* switch to SW mode */
++#else				/*for MT6572/82/92 */
++		upmu_set_vcn33_on_ctrl_wifi(0);	/* switch to SW mode */
++		hwPowerDown(MT6323_POWER_LDO_VCN33_WIFI, "WLAN");
++#endif
++#endif
+ 		Ret = -1;
+ 	}
+ 
