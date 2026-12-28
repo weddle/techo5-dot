@@ -1,3 +1,5 @@
+**Experimental `weddle` branch.** [Build the Echo Dot 2 Linux 6.18, hotspot and linked audio trial](tools/weddle/README.md). The upstream release links and installer below do not install this branch.
+
 <p align="center">
   <img src="https://raw.githubusercontent.com/HuskerMinion/techo5/main/logo/TECHO5_logo.png" alt="TECHO5" width="200">
 </p>

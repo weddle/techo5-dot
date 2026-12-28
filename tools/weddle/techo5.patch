@@ -1,0 +1,197 @@
+--- a/tools/linux/init
++++ b/tools/linux/init
+@@ -41,5 +41,12 @@
+ $BB mount -t proc proc /proc
+ $BB mount -t sysfs sysfs /sys
+-$BB mount -t tmpfs -o mode=0755 tmpfs /dev
++$BB mount -t devtmpfs -o mode=0755 devtmpfs /dev || exit 1
++BISCUIT=/biscuit
++. "$BISCUIT/start.sh"
++# Check board and block numbering before the first upstream MISC write.
++biscuit_wait /sys/class/block/mmcblk0p16/dev 15 && biscuit_board /sys || {
++	echo "Biscuit trial refused before accessing storage"
++	while :; do $BB sleep 60; done
++}
+ # /dev/null first, by hand: everything after this sends errors to it, and a redirect into a /dev/null
+ # that isn't there yet makes a plain file, which mdev then leaves alone.
+@@ -219,4 +226,5 @@
+ 
+ 	$BB mount --bind $root /newroot || { crumb "bind of slot $slot failed"; return 1; }
++	biscuit_slot || { crumb "slot scripts incompatible with trial: staying in rescue"; return 1; }
+ 	$BB mkdir -p /newroot/run/techo5
+ 	echo "$slot" > /newroot/run/techo5/slot 2>/dev/null
+@@ -318,5 +326,5 @@
+ }
+ 
+-if usb_console; then
++if biscuit_acm; then
+ 	(
+ 		while true; do
+@@ -342,4 +350,6 @@
+ 	fi
+ 	local fw=/store/techo5/firmware
++	# Check for late store entries before the upstream fallback and link pass.
++	biscuit_until 5 biscuit_firmware "$fw" || :
+ 	if [ ! -e $fw/WIFI_RAM_CODE_8163 ]; then
+ 		$BB mkdir -p /android
+@@ -378,4 +388,9 @@
+ 	crumb "firmware from $fw: $($BB ls $fw 2>/dev/null | $BB wc -l) files"
+ 
++	# No slot has run. Use this image's modules, independently of slot health.
++	if [ -n "$BISCUIT" ]; then
++		biscuit_radio
++		return $?
++	fi
+ 	if [ -x /usr/local/bin/wmtup ]; then
+ 		# It stays running: the driver asks again after a chip reset, and blocks until answered.
+@@ -430,7 +445,5 @@
+ 
+ # Inbound closed except what the unit serves, before the network (usr/local/sbin/techo5-firewall).
+-/usr/local/sbin/techo5-firewall > /dev/null 2>&1 && crumb "firewall up" || crumb "firewall not applied"
+-
+-if wifi; then
++if /usr/local/sbin/techo5-firewall > /dev/null 2>&1 && wifi; then
+ 	if network; then
+ 		# On the network and reachable: nothing should reboot this out from under anyone.
+--- a/tools/linux/rootfs/etc/techo5/boot.sh
++++ b/tools/linux/rootfs/etc/techo5/boot.sh
+@@ -52,5 +52,7 @@
+ [ -w /proc/sys/kernel/sysrq ] && echo 0 > /proc/sys/kernel/sysrq
+ $BB mount -t sysfs sysfs /sys 2>/dev/null
+-$BB mount -t tmpfs -o mode=0755 tmpfs /dev 2>/dev/null
++# /dev and /run came from this trial's initramfs.
++BISCUIT=/run/biscuit
++. "$BISCUIT/start.sh"
+ # /dev/null has to be the device, first thing on the fresh /dev: everything from here on writes to
+ # /dev/null, and a redirect into one that isn't there yet makes a plain
+@@ -72,5 +74,5 @@
+ # /run (the DHCP script, pid files), and the root filesystem runs users other than root (TECHO5's
+ # feature/addons).
+-$BB mount -t tmpfs -o mode=0755 tmpfs /run 2>/dev/null
++[ -d "$BISCUIT" ] || exit 1
+ $BB chown 0:0 /run && $BB chmod 755 /run
+ # /tmp and /var/tmp are memory anyone can write to: bounded, so a user other than root (an add-on) that
+@@ -267,5 +269,25 @@
+ 
+ # --- Inbound closed except what the Dot serves, before any network exists (usr/local/sbin/techo5-firewall).
+-/usr/local/sbin/techo5-firewall 2>&1 | while read -r l; do say "$l"; done
++# Same upstream failure policy for a blocked launch and an unstable daemon.
++biscuit_failed() {
++	case "$($BB cat $S/slots/$SLOT.state 2>/dev/null)" in
++	trial*)
++		echo "techo5-dot boot: slot $SLOT on trial never became healthy; rebooting to spend a try" > /dev/kmsg
++		echo recovery > /data/techo5-linux/restart-reason 2>/dev/null
++		$BB sync
++		$BB reboot
++		;;
++	*)
++		echo "techo5-dot boot: trial health check failed; this boot counts as a failed try" > /dev/kmsg
++		;;
++	esac
++}
++
++biscuit_acm || say "USB console unavailable"
++/usr/local/sbin/techo5-firewall || {
++	say "firewall failed; withholding networking and daemon readiness"
++	( $BB sleep 60; biscuit_failed ) &
++	exit 0
++}
+ 
+ # --- USB serial console.
+@@ -455,4 +477,7 @@
+ adopt_system_etc VolumeCurves.xml
+ adopt_vendor_wake
++# Give the store one bounded grace period before expanding its firmware glob.
++biscuit_until 5 biscuit_slot_firmware "$FW" || say "trial firmware incomplete"
++radio_ok=
+ if [ -e $FW/WIFI_RAM_CODE_8163 ]; then
+ 	[ -L /etc/firmware ] || $BB rm -rf /etc/firmware
+@@ -487,8 +512,5 @@
+ 	fi
+ 	lock_store
+-	/usr/local/bin/wmtup -patches $FW/ -power >> /data/techo5-linux/wmtup.log 2>&1 &
+-	i=0
+-	while [ $i -lt 45 ] && [ ! -e /sys/class/net/wlan0 ]; do $BB sleep 1; i=$((i + 1)); done
+-	say "wlan0 $([ -e /sys/class/net/wlan0 ] && echo up || echo missing) after ${i}s"
++	biscuit_radio && radio_ok=1 || say "CONSYS unavailable"
+ else
+ 	say "no Wi-Fi firmware: no Wi-Fi"
+@@ -599,9 +621,15 @@
+ BT_CONNECT=
+ [ $BOARD = radar ] && BT_CONNECT=1
+-TECHO5_BT_CONNECT=$BT_CONNECT /usr/local/sbin/techo5-bt > /dev/null 2>&1 &
++if [ "$radio_ok" = 1 ] && biscuit_wait /sys/class/bluetooth/hci0 10; then
++	TECHO5_BT_NATIVE=biscuit /usr/local/sbin/techo5-bt > /dev/null 2>&1 &
++fi
+ 
+ # --- Everything the daemon needs is there: let it start (techo5-run waits on this).
+-$BB touch /run/techo5/ready
+-say "ready at $($BB date)"
++# Never count an echod process alone as proof the drivers loaded.
++if [ "$radio_ok" = 1 ] && biscuit_audio && $BB touch /run/techo5/ready; then
++	say "ready at $($BB date)"
++else
++	say "trial missing radio, audio or privacy; withholding daemon readiness"
++fi
+ [ -w /proc/sys/kernel/printk_devkmsg ] && echo ratelimit > /proc/sys/kernel/printk_devkmsg
+ 
+@@ -618,5 +646,6 @@
+ 	healthy=
+ 	n=0
+-	while [ $n -lt 5 ]; do
++	# Keep the console window. No PID can qualify if the runner is gated.
++	while [ $n -lt 5 ] && [ -e /run/techo5/ready ]; do
+ 		p1=$($BB pidof echod)
+ 		$BB sleep 30
+@@ -625,20 +654,12 @@
+ 		n=$((n + 1))
+ 	done
+-	if [ -n "$healthy" ]; then
+-		/usr/local/sbin/slotctl commit > /dev/kmsg 2>&1
++	# A successful exit alone does not prove the directory-slot rename stuck.
++	if [ -n "$healthy" ] && [ -e /run/techo5/ready ] && biscuit_ready &&
++		/usr/local/sbin/slotctl commit > /dev/kmsg 2>&1 &&
++		[ "$($BB cat "$S/slots/$SLOT.state" 2>/dev/null)" = good ]; then
+ 		printf 'TECHO5-TRIES 0 healthy\n' | $BB dd of=$MISC bs=512 seek=14 count=1 conv=notrunc,sync 2>/dev/null
+ 		echo "techo5-dot boot: healthy; slot committed, try count reset" > /dev/kmsg
+ 	else
+-		case "$($BB cat $S/slots/$SLOT.state 2>/dev/null)" in
+-		trial*)
+-			echo "techo5-dot boot: slot $SLOT on trial never became healthy; rebooting to spend a try" > /dev/kmsg
+-			echo recovery > /data/techo5-linux/restart-reason 2>/dev/null
+-			$BB sync
+-			$BB reboot
+-			;;
+-		*)
+-			echo "techo5-dot boot: daemon not staying up; this boot counts as a failed try" > /dev/kmsg
+-			;;
+-		esac
++		biscuit_failed
+ 	fi
+ ) &
+--- a/tools/linux/rootfs/usr/local/sbin/techo5-bt
++++ b/tools/linux/rootfs/usr/local/sbin/techo5-bt
+@@ -122,5 +122,8 @@
+ fi
+ 
+-if [ -n "$TECHO5_BT_NATIVE" ]; then
++if [ "$TECHO5_BT_NATIVE" = biscuit ]; then
++	# BTIF registers hci0 and sets its own factory address. No SDIO reset.
++	:
++elif [ -n "$TECHO5_BT_NATIVE" ]; then
+ 	# The kernel's own hci0 (btmtksdio, the Echo Pop): TECHO5's t5_bt_native (techo5-lib.sh, the Show 8 2nd
+ 	# gen's MT7663 on 6.18), before bluetoothd starts, since the kernel takes a new address only while the
+@@ -216,5 +219,5 @@
+ # (hci_write_sc_support_sync), so hci0 is off when bluetoothd starts and the check below works with it off.
+ CONF=
+-if [ -n "$TECHO5_BT_NATIVE" ]; then
++if [ -n "$TECHO5_BT_NATIVE" ] && [ "$TECHO5_BT_NATIVE" != biscuit ]; then
+ 	sed 's/^#SecureConnections = on$/SecureConnections = off/' /etc/bluetooth/main.conf > /run/techo5-bt-main.conf
+ 	if grep -q '^SecureConnections = off$' /run/techo5-bt-main.conf; then
+@@ -249,5 +252,5 @@
+ # Secure connections checked (bluetoothd set them off above, with hci0 off), and turned off once more,
+ # with hci0 off, if they are on.
+-if [ -n "$TECHO5_BT_NATIVE" ]; then
++if [ -n "$TECHO5_BT_NATIVE" ] && [ "$TECHO5_BT_NATIVE" != biscuit ]; then
+ 	sleep 2
+ 	if bm 3 info 2>/dev/null | grep -q "current settings:.*secure-conn"; then

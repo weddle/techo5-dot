@@ -1,5 +1,18 @@
 TECHO5 Dot builds on the work of other open-source projects.
 
+Experimental Biscuit build (tools/weddle, tools/biscuit618, tools/biscuit-hotspot)
+  Copyright (c) 2026 EchoRefurb Contributors. Original userspace additions
+  are under the MIT terms in LICENSE with this copyright notice. Kernel
+  changes are not MIT: see tools/biscuit618/COPYING and the individual
+  notices. The Linux 6.18 queue adapts aslater3 and the LibreEcho contributors'
+  MT8163 kernel and connectivity work, distinct from the Radar image below.
+  See tools/biscuit618/README.md for upstream revisions and modifications.
+  The shared daemon comes from the commit in tools/weddle/techo5.rev; keep its
+  NOTICE, including EchoLocal and the native audio notices, with distributions.
+  Alpine's hostapd 2.11-r4 is fetched separately for local slot assembly.
+  Copyright (c) 2002-2024, Jouni Malinen and contributors. See the complete
+  BSD-3-Clause terms in tools/biscuit-hotspot/hostapd.LICENSE.
+
 TECHO5, https://github.com/HuskerMinion/techo5 (MIT)
   The echod daemon (dot build), the Linux image tooling and the rootfs slot design.
 
