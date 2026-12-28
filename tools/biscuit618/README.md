@@ -85,6 +85,24 @@ starting the audio daemon. The jack adapter exposes `/sys/class/switch/h2w/state
 For each queue the digest covers SHA-256 manifest lines (`hex`, two spaces,
 filename, LF) for `series` followed by each patch in listed order.
 
+The patch headers retain the original author names and dates. Many of the
+MT8163 patches identify [Andy Slater's LibreEcho-Linux-6.1 tree at
+ac890a53](https://github.com/aslater3/LibreEcho-Linux-6.1/tree/ac890a53b229db1c624a9c4eb6348e20c11cac43)
+as their source. The Echo Refurb port adapted the series for Linux 6.18
+and added Biscuit-specific changes. Public source preparation by weddle on
+2026-12-28 removed embedded FPGA data, captured padding and built-in
+firmware settings (0014, 0025, 0037 and 0038), and normalized contact
+metadata. These are not unmodified upstream patches.
+
+The [connectivity base](https://github.com/aslater3/LibreEcho-mt8163-connectivity/tree/768c83b72c6e4d5e64b55a7904ac5a44fb999594)
+is the out-of-tree continuation of the LibreEcho Linux 6.1 MediaTek
+drivers. This repository ships the patch queue, not an independently
+relicensed vendor tree. Linux changes are GPL-2.0-only subject to the
+individual file notices. The user-space `wmt_bringup.c` is distinct:
+Echo Refurb's clean-room analysis of Echo firmware and the public driver
+interface informed a replacement for `wmt_loader` and `wmt_launcher`.
+Neither Android executable nor a decompiler listing is included.
+
 - [Linux stable v6.18.68](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tag/?h=v6.18.68),
   with 40 patches including the MT8163 port by **aslater3 and the LibreEcho
   contributors** ([LibreEcho-Linux](https://github.com/aslater3/LibreEcho-Linux)
