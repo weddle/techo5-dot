@@ -2,6 +2,8 @@
 
 This branch combines the [kernel and ten modules](../biscuit618/README.md), the [isolated hotspot](../biscuit-hotspot/apply.sh) and a [pinned revision](techo5.rev) of [the shared native audio build](https://github.com/weddle/techo5/tree/weddle/tools/weddle). No private Git checkout, factory image or attached device is needed to build. Not for Radar or Dot 3. The upstream installer and releases do **not** install this fork.
 
+The pinned daemon brings in [Echo DSP](https://github.com/weddle/echo-dsp) and [Echo Neural Engine](https://github.com/weddle/echo-neural-engine-rs) through its `tools/weddle/components.lock`. Both source trees travel with the daemon, not as floating dependencies. To inspect the exact pair from a local clone, run `git -C ../techo5-audio show "$(cat tools/weddle/techo5.rev):tools/weddle/components.lock"`. Update the shared fork first, then bump `techo5.rev` here.
+
 ## Build
 
 Use a case-sensitive Linux build host with the [kernel prerequisites](../biscuit618/README.md) and the [native prerequisites](https://github.com/weddle/techo5/tree/weddle/tools/weddle#native-audio--experimental-fork-builds). Run at this repository's root with a fresh work directory:
