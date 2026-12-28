@@ -30,9 +30,24 @@ def run(*args):
 def arm_elf(path, kind):
     with path.open("rb") as f:
         header = f.read(52)
-    require(len(header) == 52 and header[:7] == b"\x7fELF\x01\x01\x01" and
-            struct.unpack_from("<HH", header, 16) == (kind, 40) and header[39] == 5,
-            f"{path}: expected little-endian ARM ELF32 EABI5")
+        require(len(header) == 52 and header[:7] == b"\x7fELF\x01\x01\x01" and
+                struct.unpack_from("<HH", header, 16) == (kind, 40) and header[39] == 5,
+                f"{path}: expected little-endian ARM ELF32 EABI5")
+        if kind == 2:
+            # ELF32 executable: no PT_INTERP or PT_DYNAMIC in the program table.
+            offset, = struct.unpack_from("<I", header, 28)
+            size, count = struct.unpack_from("<HH", header, 42)
+            require(size == 32 and count > 0, "missing WMT program table")
+            f.seek(offset)
+            for _ in range(count):
+                entry = f.read(size)
+                require(len(entry) == size and struct.unpack_from("<I", entry)[0] not in (2, 3),
+                        "expected a static WMT loader")
+
+
+def check_magic(magic):
+    require(magic.startswith(RELEASE + " ") and {"ARMv7", "SMP", "preempt", "modversions"}
+            <= set(magic.split()), f"unexpected vermagic: {magic}")
 
 
 def modules():
@@ -51,8 +66,7 @@ def modules():
             exports[symbol] = int(crc, 16), Path(owner).name.replace("-", "_")
     require(set(files) == set(RADIO + AUDIO), "incomplete module set")
     magic = run("modinfo", "-F", "vermagic", files[RADIO[0]])
-    require(magic.startswith(RELEASE + " ") and {"ARMv7", "SMP", "preempt", "modversions"}
-            <= set(magic.split()), f"unexpected vermagic: {magic}")
+    check_magic(magic)
     loaded = set()
     for name in RADIO + AUDIO:
         path = files[name]
@@ -78,13 +92,11 @@ def modules():
     return files
 
 
-def kernel_blob():
-    zimage = (BOOT / "zImage").read_bytes()
+def check_image(zimage):
     require(struct.unpack_from("<III", zimage, 36) == (0x016f2818, 0, len(zimage)), "not a bare ARM zImage")
     raw = zlib.decompress(memoryview(zimage)[zimage.index(b"\x1f\x8b\x08"):], 31)
     config = zlib.decompress(memoryview(raw)[raw.index(b"IKCFG_ST") + 8:], 31)
-    require(config == (KERNEL / ".config").read_bytes() and f"Linux version {RELEASE} ".encode() in raw,
-            "unexpected kernel release or embedded config")
+    require(f"Linux version {RELEASE} ".encode() in raw, "unexpected kernel release")
     lines = set(config.decode().splitlines())
     for line in (ROOT / "biscuit.fragment").read_text().splitlines():
         if line.startswith(("CONFIG_", "# CONFIG_")):
@@ -93,6 +105,12 @@ def kernel_blob():
                    "USB_CONFIGFS_ACM", "SND_JACK_INPUT_DEV", "AMZ_PRIVACY", "MTK_THERMAL", "FW_LOADER",
                    "MTK_MT8163_CONSYS_HOST", "CFG80211", "CFG80211_WEXT", "BT", "PACKET"):
         require(f"CONFIG_{option}=y" in lines, f"missing kernel support for {option}")
+    return config
+
+
+def kernel_blob():
+    zimage = (BOOT / "zImage").read_bytes()
+    require(check_image(zimage) == (KERNEL / ".config").read_bytes(), "embedded config mismatch")
     trees = []
     for suffix, version in (("", "evt"), ("-minevt", "min_evt")):
         path = BOOT / f"dts/mediatek/libreecho-biscuit-puffin{suffix}.dtb"
@@ -109,13 +127,8 @@ def kernel_blob():
     return b"".join([zimage, *trees])
 
 
-def artifacts():
-    loader = WORK / "wmt_bringup"
-    arm_elf(loader, 2)
-    headers = run(CROSS + "readelf", "-lW", loader)
-    require("INTERP" not in headers and "DYNAMIC" not in headers, "expected a static WMT loader")
-    files = modules()
-    result = {BLOB: kernel_blob(), "biscuit/wmt_bringup": loader}
+def payload(kernel, loader, files):
+    result = {BLOB: kernel, "biscuit/wmt_bringup": loader}
     for group, names in (("radio", RADIO), ("audio", AUDIO)):
         result[f"biscuit/{group}.load"] = "".join(name + "\n" for name in names).encode()
         for name in names:
@@ -129,13 +142,72 @@ def verify(directory, files):
             "unexpected or missing staged files")
     sums = []
     for name, source in files.items():
-        expected = digest(source) if isinstance(source, Path) else hashlib.sha256(source).hexdigest()
         path = directory / name
-        require(not path.is_symlink() and path.is_file() and digest(path) == expected, f"changed {name}")
-        sums.append(f"{expected}  {name}\n")
+        require(not path.is_symlink() and path.is_file(), f"invalid file: {name}")
+        actual = digest(path)
+        if source != path:
+            expected = digest(source) if isinstance(source, Path) else hashlib.sha256(source).hexdigest()
+            require(actual == expected, f"changed {name}")
+        sums.append(f"{actual}  {name}\n")
     manifest = directory / "SHA256SUMS"
     require(not manifest.is_symlink() and manifest.read_bytes() == "".join(sums).encode(), "wrong SHA256SUMS")
     require(os.access(directory / "biscuit/wmt_bringup", os.X_OK), "WMT loader is not executable")
+
+
+def root_properties(tree):
+    # Only the root node is needed to distinguish evt from min_evt.
+    pos, strings = struct.unpack_from(">II", tree, 8)
+    require(tree[pos:pos + 8] == b"\0\0\0\1\0\0\0\0", "missing FDT root")
+    pos += 8
+    props = {}
+    while True:
+        token, = struct.unpack_from(">I", tree, pos)
+        pos += 4
+        if token == 4:  # FDT_NOP
+            continue
+        if token != 3:  # FDT_PROP
+            return props
+        size, offset = struct.unpack_from(">II", tree, pos)
+        pos += 8
+        start = strings + offset
+        name = tree[start:tree.index(b"\0", start)]
+        props[name] = tree[pos:pos + size]
+        pos += (size + 3) & ~3
+
+
+def verify_out(directory):
+    """Check a transported payload without Kbuild, kmod, dtc or a cross compiler."""
+    loader = directory / "biscuit/wmt_bringup"
+    files = {name: directory / f"biscuit/{name}.ko" for name in RADIO + AUDIO}
+    verify(directory, payload(directory / BLOB, loader, files))
+    arm_elf(loader, 2)
+    magic = None
+    for name, path in files.items():
+        arm_elf(path, 1)
+        data = path.read_bytes()
+        ident = name.replace("-", "_").encode()
+        require(b"name=" + ident + b"\0" in data, f"wrong module: {name}")
+        start = data.index(b"vermagic=") + len(b"vermagic=")
+        current = data[start:data.index(b"\0", start)].decode()
+        if magic is None:
+            check_magic(current)
+            magic = current
+        require(current == magic, f"wrong vermagic: {name}")
+
+    # No dtc installation is needed on the receiving host.
+    blob = (directory / BLOB).read_bytes()
+    pos, = struct.unpack_from("<I", blob, 44)
+    check_image(blob[:pos])
+    for revision in (b"evt", b"min_evt"):
+        tag, size = struct.unpack_from(">II", blob, pos)
+        require(tag == 0xd00dfeed and 40 <= size <= 65536 and pos + size <= len(blob), "bad FDT extent")
+        props = root_properties(blob[pos:pos + size])
+        compatible = b"amazon,biscuit-puffin\0libreecho,biscuit-puffin\0mediatek,mt8163\0"
+        require(props.get(b"compatible") == compatible and props.get(b"version") == revision + b"\0",
+                "wrong board or DTB order")
+        pos += size
+    require(pos == len(blob), "unexpected data after min_evt DTB")
+    print(f"Verified transported {RELEASE} payload in {directory}")
 
 
 def stage(files):
@@ -156,9 +228,14 @@ def stage(files):
 
 
 if __name__ == "__main__":
-    require(sys.argv[1:] in (["stage"], ["verify"]), "use stage or verify")
+    if len(sys.argv) == 3 and sys.argv[1] == "verify-out":
+        verify_out(Path(sys.argv[2]))
+        sys.exit(0)
+    require(sys.argv[1:] in (["stage"], ["verify"]), "use stage, verify or verify-out DIRECTORY")
     check()
-    files = artifacts()
+    loader = WORK / "wmt_bringup"
+    arm_elf(loader, 2)
+    files = payload(kernel_blob(), loader, modules())
     if sys.argv[1] == "stage":
         stage(files)
     else:

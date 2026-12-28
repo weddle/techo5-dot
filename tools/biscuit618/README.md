@@ -52,6 +52,14 @@ config, checks both FDTs, the WMT executable, module ABI, symbol CRCs and load
 order, then compares the staged bytes and manifest against the build. It neither
 loads modules nor tests a boot, Wi-Fi association or audio on hardware.
 
+To check a copy of `out/` on another host with just Python 3.11 and this
+recipe, run `python3 -B artifacts.py verify-out /path/to/out` from this
+directory. This checks the exact file set, hashes, load lists, ELF types,
+module names and vermagic, embedded kernel config and dual-DTB layout.
+It cannot repeat checks against the original build's `Module.symvers` or
+authenticate the manifest. Use `make verify` before transferring, and obtain
+the manifest from a trusted source.
+
 ## Output contract
 
 - `out/techo5-dot-kernel-618-biscuit.zImage-dtb`: bare `zImage` followed by
