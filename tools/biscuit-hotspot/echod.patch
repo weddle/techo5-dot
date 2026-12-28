@@ -1,0 +1,926 @@
+diff --git a/internal/feature/portal/biscuit618_test.go b/internal/feature/portal/biscuit618_test.go
+new file mode 100644
+index 0000000..22bc612
+--- /dev/null
++++ b/internal/feature/portal/biscuit618_test.go
+@@ -0,0 +1,228 @@
++package portal
++
++import (
++	"slices"
++	"strings"
++	"testing"
++	"time"
++)
++
++func newBiscuit618Portal(t *testing.T) *testPortal {
++	t.Helper()
++	saved := wmtSettle
++	wmtSettle = time.Millisecond
++	t.Cleanup(func() { wmtSettle = saved })
++	tp := newTestPortal()
++	tp.ap = apWay{iface: defaultAP, wmtAP: true}
++	tp.f.noAP = true
++	tp.f.files[wmtWifi] = nil
++	tp.f.files["/sys/class/net/wlan0"] = nil
++	return tp
++}
++
++func TestBiscuit618Prerequisites(t *testing.T) {
++	for _, missing := range []string{"hostapd", "killall", dotNetScript, wmtWifi} {
++		t.Run(missing, func(t *testing.T) {
++			tp := newBiscuit618Portal(t)
++			tp.f.missing = missing
++			delete(tp.f.files, missing)
++			tp.f.noAP = false // an existing ap0 must not bypass the control node check
++			tp.detected(t)
++			if tp.State().Capable || tp.StartFromButton() {
++				t.Fatal("offered a hotspot without", missing)
++			}
++			tp.after(0)
++			if len(tp.f.wmt) != 0 || slices.Contains(tp.f.commands(), "killall udhcpc wpa_supplicant") {
++				t.Error("disrupted station Wi-Fi")
++			}
++		})
++	}
++}
++
++// Biscuit 6.18 ap0 lifecycle: stops STA, switches /dev/wmtWifi to "A", starts hostapd + dnsmasq
++// with non-routing firewall, survives keep() ticks while wlan0 is down, and hands back to wlan0
++// STA ("0" -> "1" + techo5-net restart) on cancel.
++func TestBiscuit618HotspotUpKeepAndStationHandoff(t *testing.T) {
++	tp := newBiscuit618Portal(t)
++	delete(tp.f.files, "/etc/resolv.conf")
++	tp.f.failCmd = "-t nat -S" // an isolated AP needs no NAT table
++	tp.detected(t)
++	if !tp.State().Capable {
++		t.Fatal("not offered with hostapd and /dev/wmtWifi present")
++	}
++	tp.StartFromButton()
++	tp.after(0)
++	h := tp.State().Hotspot
++	if h.Phase != Running {
++		t.Fatalf("hotspot %+v", h)
++	}
++	if !slices.Equal(tp.f.wmt, []string{"A"}) {
++		t.Errorf("wmtWifi = %q, want [A]", tp.f.wmt)
++	}
++	if string(tp.f.files[ipForward]) != "0\n" {
++		t.Errorf("ip_forward modified in non-routing 6.18 mode: %q", tp.f.files[ipForward])
++	}
++	cmds := tp.f.commands()
++	for _, want := range []string{
++		"killall udhcpc wpa_supplicant",
++		"ip addr flush dev wlan0",
++		"ip link set wlan0 down",
++		"start hostapd -P " + hostapdPid + " " + hostapdConf,
++		"ip addr add 10.213.47.1/24 dev ap0",
++	} {
++		if !slices.Contains(cmds, want) {
++			t.Errorf("missing %q in:\n%s", want, strings.Join(cmds, "\n"))
++		}
++	}
++	fence := slices.Index(cmds, ipt+" -w -t mangle -I FORWARD 1 -j "+chainGuard)
++	if fence < 0 || fence >= slices.Index(cmds, "killall udhcpc wpa_supplicant") {
++		t.Error("station stopped before the firewall was in place")
++	}
++	for _, c := range cmds {
++		if strings.HasPrefix(c, "start dnsmasq ") && (!strings.Contains(c, "--port=0") || strings.Contains(c, "option:router,")) {
++			t.Error("advertised routing or DNS without a station link")
++		}
++		if strings.Contains(c, "MASQUERADE") || strings.Contains(c, "p2p0") || strings.Contains(c, chainDst) || strings.Contains(c, "--dport 53") {
++			t.Errorf("unexpected command in 6.18 ap0 mode: %s", c)
++		}
++	}
++	// While ap0 is up, wlan0 is intentionally down; keep() must not terminate for link loss.
++	tp.mu.Lock()
++	tp.net = link{}
++	tp.mu.Unlock()
++	tp.answer(online) // a probe here would wrongly close the hotspot
++	tp.after(tick)
++	tp.after(tick)
++	tp.after(tick)
++	if got := tp.State().Hotspot.Phase; got != Running {
++		t.Fatalf("hotspot stopped while wlan0 was down: %v", got)
++	}
++
++	// Teardown hands the radio back to wlan0 STA and restarts techo5-net.
++	tp.Cancel()
++	tp.after(0)
++	if got := tp.State().Hotspot.Phase; got != Off {
++		t.Fatalf("hotspot after cancel: %v", got)
++	}
++	if !slices.Equal(tp.f.wmt, []string{"A", "0", "1"}) {
++		t.Errorf("wmtWifi = %q, want [A 0 1]", tp.f.wmt)
++	}
++	cmds = tp.f.commands()
++	for _, want := range []string{
++		"ip addr flush dev ap0",
++		"ip link set ap0 down",
++		"ip link set wlan0 up",
++		dotNetScript + " restart",
++	} {
++		if !slices.Contains(cmds, want) {
++			t.Errorf("missing teardown command %q", want)
++		}
++	}
++	leftOn(t, tp.f, defaultAP)
++}
++
++// If the first write("A") fails, enterWmtAP resets with "0", settles, and retries "A".
++func TestBiscuit618HotspotRetryAfterWmtAFailure(t *testing.T) {
++	tp := newBiscuit618Portal(t)
++	tp.f.failWmtAOnce = true
++	tp.detected(t)
++	tp.StartFromButton()
++	tp.after(0)
++	if tp.State().Hotspot.Phase != Running {
++		t.Fatalf("hotspot did not recover after transient wmtWifi A failure: %+v", tp.State().Hotspot)
++	}
++	if !slices.Equal(tp.f.wmt, []string{"A", "0", "A"}) {
++		t.Errorf("wmtWifi = %q, want [A 0 A]", tp.f.wmt)
++	}
++	tp.Cancel()
++	tp.after(0)
++	leftOn(t, tp.f, defaultAP)
++}
++
++// DHCP (dnsmasq) failure during startup rolls back hostapd, firewall, ap0, and restores wlan0 STA.
++func TestBiscuit618HotspotDHCPFailureRollback(t *testing.T) {
++	for _, c := range []struct {
++		name  string
++		setup func(*testPortal)
++	}{
++		{"start dnsmasq error", func(tp *testPortal) { tp.f.failCmd = "start dnsmasq" }},
++		{"dnsmasq exits immediately", func(tp *testPortal) { tp.f.dhcpExitNow = true }},
++	} {
++		t.Run(c.name, func(t *testing.T) {
++			tp := newBiscuit618Portal(t)
++			c.setup(tp)
++			tp.detected(t)
++			tp.StartFromButton()
++			tp.after(0)
++			if st := tp.State(); st.Hotspot.Phase != Failed || st.Capable {
++				t.Errorf("state after DHCP failure: %+v", st)
++			}
++			if !slices.Equal(tp.f.wmt, []string{"A", "0", "1"}) {
++				t.Errorf("wmtWifi rollback = %q, want [A 0 1]", tp.f.wmt)
++			}
++			if !slices.Contains(tp.f.commands(), dotNetScript+" restart") {
++				t.Error("missing station restore on DHCP failure rollback")
++			}
++			leftOn(t, tp.f, defaultAP)
++		})
++	}
++}
++
++// Canceling while 6.18 ap0 is starting aborts startup, rolls back to wlan0 STA, and does not poison Capable.
++func TestBiscuit618HotspotCancelDuringStartup(t *testing.T) {
++	tp := newBiscuit618Portal(t)
++	tp.f.noWmtAP = true
++	tp.f.onWmtA = tp.Cancel
++	tp.detected(t)
++	tp.StartFromButton()
++	tp.after(0)
++	st := tp.State()
++	if st.Hotspot.Phase != Off {
++		t.Errorf("phase after mid-startup cancel = %v, want Off", st.Hotspot.Phase)
++	}
++	if !st.Capable {
++		t.Error("mid-startup cancel poisoned Capable")
++	}
++	if !slices.Equal(tp.f.wmt, []string{"A", "0", "1"}) {
++		t.Errorf("wmtWifi rollback = %q, want [A 0 1]", tp.f.wmt)
++	}
++	if !slices.Contains(tp.f.commands(), dotNetScript+" restart") {
++		t.Error("missing station restore after mid-startup cancel")
++	}
++	leftOn(t, tp.f, defaultAP)
++}
++
++// A failed restart leaves a marker for the next daemon, but never a password file.
++func TestBiscuit618HotspotCrashCleanup(t *testing.T) {
++	tp := newBiscuit618Portal(t)
++	f := tp.f
++	f.files[runDir] = nil
++	f.files[wmtAPMarker] = nil
++	f.files[hostapdConf] = nil
++	f.files[ipForward] = []byte("1\n")
++	f.noAP = false
++	f.failCmd = dotNetScript
++	cleanup(f, tp.ap)
++	if !f.exists(wmtAPMarker) || f.exists(hostapdConf) || f.held {
++		t.Error("lost recovery marker, retained password file or kept station hold")
++	}
++	f.failCmd = ""
++	cleanup(f, tp.ap)
++	if f.exists(runDir) || !slices.Equal(f.wmt, []string{"0", "1", "0", "1"}) {
++		t.Errorf("failed to retry station recovery: %q", f.wmt)
++	}
++	if string(f.files[ipForward]) != "1\n" {
++		t.Error("changed unrelated forwarding state")
++	}
++}
++
++func TestStockCleanupDoesNotSwitchRadio(t *testing.T) {
++	f := newFakeHost()
++	f.files[wmtWifi] = nil
++	f.files[runDir] = nil
++	f.files[wmtAPMarker] = nil
++	cleanup(f, apWay{iface: p2pAP, supplicant: true})
++	if len(f.wmt) != 0 || slices.Contains(f.commands(), dotNetScript+" restart") {
++		t.Fatal("stock cleanup switched radio modes")
++	}
++}
+diff --git a/internal/feature/portal/fake_test.go b/internal/feature/portal/fake_test.go
+index e2e1f1f..9fa9d4e 100644
+--- a/internal/feature/portal/fake_test.go
++++ b/internal/feature/portal/fake_test.go
+@@ -8,6 +8,7 @@ import (
+ 	"strconv"
+ 	"strings"
+ 	"sync"
++	"syscall"
+ 	"time"
+ )
+ 
+@@ -36,6 +37,11 @@ type fakeHost struct {
+ 	keepX          bool              // -X never takes a chain out
+ 	stuck          bool              // ip_forward cannot be turned off
+ 	noP2P          bool              // wmtWifi takes S but no p2p0 comes
++	noWmtAP        bool              // wmtWifi takes A but no ap0 comes
++	failWmtAOnce   bool              // first write("A") to wmtWifi fails
++	onWmtA         func()            // run when wmtWifi receives "A"
++	dhcpExitNow    bool              // dnsmasq exits immediately upon start
++	missing        string            // a command absent from the image
+ 	wmt            []string          // what was written to wmtWifi
+ 	wifiAPNoCreate bool              // wifiAPScript exits 0 without making ap0
+ 	wifiAPDeadline time.Duration     // remaining deadline seen on ctx when wifiAPScript ran
+@@ -183,6 +189,9 @@ func (f *fakeHost) start(name string, args []string, line func(string)) (proc, e
+ 			}
+ 		}()
+ 	}
++	if name == "dnsmasq" && f.dhcpExitNow {
++		p.exit()
++	}
+ 	return p, nil
+ }
+ 
+@@ -204,8 +213,29 @@ func (f *fakeHost) write(path string, b []byte, mode os.FileMode) error {
+ 	}
+ 	if path == wmtWifi {
+ 		f.wmt = append(f.wmt, string(b))
+-		if !f.noP2P {
+-			f.files["/sys/class/net/"+p2pAP] = nil
++		switch string(b) {
++		case "S\n":
++			if !f.noP2P {
++				f.files["/sys/class/net/"+p2pAP] = nil
++			}
++		case "A":
++			if f.failWmtAOnce {
++				f.failWmtAOnce = false
++				return syscall.EBUSY
++			}
++			delete(f.files, "/sys/class/net/wlan0")
++			f.noAP = f.noWmtAP
++			if f.onWmtA != nil {
++				hook := f.onWmtA
++				f.mu.Unlock()
++				hook()
++				f.mu.Lock()
++			}
++		case "0":
++			f.noAP = true
++			delete(f.files, "/sys/class/net/wlan0")
++		case "1":
++			f.files["/sys/class/net/wlan0"] = nil
+ 		}
+ 		return nil
+ 	}
+@@ -244,7 +274,7 @@ func (f *fakeHost) exists(path string) bool {
+ 	return err == nil
+ }
+ 
+-func (f *fakeHost) have(string) bool { return true }
++func (f *fakeHost) have(name string) bool { return name != f.missing }
+ 
+ func (f *fakeHost) nets(string) []*net.IPNet { return f.taken }
+ 
+diff --git a/internal/feature/portal/here_dot.go b/internal/feature/portal/here_dot.go
+index b88a1bf..ce4fbd5 100644
+--- a/internal/feature/portal/here_dot.go
++++ b/internal/feature/portal/here_dot.go
+@@ -20,27 +20,58 @@ func here() bool { return true }
+ // same with the fix or without, so this is the only way to tell.
+ const apFixMarker = "/sys/module/wlan_mt/parameters/techo5_ap_ie_checked"
+ 
+-// hotspotHere is whether this device may open the hotspot: the Echo Dot 2nd gen (biscuit) and the Echo 2nd
+-// gen (radar, the same driver on the same 3.18 kernel and patches), on Amazon's 3.18 kernel with patch
+-// 0050 in it. Not the Echo 2nd gen on Linux 6.1 (LibreEcho's driver, untried). Looked at once: neither the
+-// kernel nor its parameters change while it runs.
+-var hotspotHere = sync.OnceValue(func() bool {
+-	if layout.Board != "biscuit" && !layout.Radar() {
+-		return false
+-	}
++// mt8163WlanModule is the sysfs directory for the Linux 6.18 out-of-tree MT8163 WLAN driver.
++const mt8163WlanModule = "/sys/module/mt8163_wlan"
++
++type gen2Hotspot struct {
++	ok bool
++	ap apWay
++}
++
++// gen2State decides once per boot whether this gen-2 Echo may open the hotspot and which interface
++// path it uses:
++//   - Stock 3.18.x with patch 0050 (apFixMarker == "Y"): p2p0 + wpa_supplicant on Biscuit and Radar.
++//   - Biscuit Linux 6.18 (-techo5-biscuit) with mt8163_wlan loaded: exclusive ap0 + hostapd via
++//     /dev/wmtWifi ("A" <-> "0"/"1"). Radar on 6.18 is kept disabled until proven on hardware.
++var gen2State = sync.OnceValue(func() gen2Hotspot {
+ 	release, _ := os.ReadFile("/proc/sys/kernel/osrelease")
+ 	marker, _ := os.ReadFile(apFixMarker)
+-	return gen2Ready(string(release), string(marker))
++	_, err := os.Stat(mt8163WlanModule)
++	ok, ap := gen2Mode(layout.Board, layout.BoardDoubt, string(release), string(marker), err == nil)
++	return gen2Hotspot{ok: ok, ap: ap}
+ })
+ 
+-// gen2Ready is whether a kernel of this release with this marker's value may run the access point: 3.18,
+-// Amazon's, and the marker Y (patch 0050).
++// hotspotHere is whether this device may open the hotspot.
++var hotspotHere = func() bool { return gen2State().ok }
++
++// gen2Ready is whether a kernel of this release with this marker's value may run the stock 3.18
++// access point: 3.18, Amazon's, and the marker Y (patch 0050).
+ func gen2Ready(release, marker string) bool {
+ 	return strings.HasPrefix(strings.TrimSpace(release), "3.18.") && strings.TrimSpace(marker) == "Y"
+ }
+ 
+-// deviceAP is the way this device opens its access point: wpa_supplicant on p2p0 (apWay).
+-func deviceAP() apWay { return apWay{iface: p2pAP, supplicant: true} }
++// Only an explicitly named build, never a generic 6.18 or a similarly named variant.
++func biscuit618Ready(release string) bool {
++	version, ok := strings.CutSuffix(strings.TrimSpace(release), "-techo5-biscuit")
++	patch, series := strings.CutPrefix(version, "6.18.")
++	return ok && series && patch != "" && strings.Trim(patch, "0123456789") == ""
++}
++
++// gen2Mode selects the hotspot capability and access-point mode for a gen-2 Echo board and kernel.
++func gen2Mode(board, doubt, release, marker string, has618Wlan bool) (bool, apWay) {
++	p2p := apWay{iface: p2pAP, supplicant: true}
++	if (board == "biscuit" || board == "radar") && gen2Ready(release, marker) {
++		return true, p2p
++	}
++	if board == "biscuit" && doubt == "" && has618Wlan && biscuit618Ready(release) {
++		return true, apWay{iface: defaultAP, wmtAP: true}
++	}
++	return false, p2p
++}
++
++// deviceAP is the way this device opens its access point: wpa_supplicant on p2p0 (stock 3.18) or
++// hostapd on ap0 with /dev/wmtWifi station handoff (Biscuit Linux 6.18).
++func deviceAP() apWay { return gen2State().ap }
+ 
+ // speaksPassword is whether the password is said rather than shown: a Dot has no screen.
+ var speaksPassword = func() bool { return true }
+diff --git a/internal/feature/portal/here_dot_test.go b/internal/feature/portal/here_dot_test.go
+index 7ecef21..f9ef012 100644
+--- a/internal/feature/portal/here_dot_test.go
++++ b/internal/feature/portal/here_dot_test.go
+@@ -4,7 +4,7 @@ package portal
+ 
+ import "testing"
+ 
+-// The Dot 2's hotspot only on Amazon's 3.18 kernel with patch 0050's marker: not without it (the panic),
++// The Dot 2's stock hotspot only on Amazon's 3.18 kernel with patch 0050's marker: not without it (the panic),
+ // and not on the Echo 2nd gen's Linux 6.1.
+ func TestGen2Ready(t *testing.T) {
+ 	for _, c := range []struct {
+@@ -25,3 +25,39 @@ func TestGen2Ready(t *testing.T) {
+ 		t.Errorf("the Dot 2's way: %+v", deviceAP())
+ 	}
+ }
++
++func TestGen2Mode(t *testing.T) {
++	p2p := apWay{iface: p2pAP, supplicant: true}
++	ap618 := apWay{iface: defaultAP, wmtAP: true}
++	for _, c := range []struct {
++		name       string
++		board      string
++		doubt      string
++		release    string
++		marker     string
++		has618Wlan bool
++		wantOK     bool
++		wantAP     apWay
++	}{
++		{"biscuit 3.18 with patch 0050", "biscuit", "", "3.18.19-bt\n", "Y\n", false, true, p2p},
++		{"radar 3.18 with patch 0050", "radar", "", "3.18.19-bt\n", "Y\n", false, true, p2p},
++		{"biscuit 3.18 without marker", "biscuit", "", "3.18.19-bt\n", "", false, false, p2p},
++		{"biscuit 6.1 libreecho", "biscuit", "", "6.1.178-libreecho\n", "Y\n", true, false, p2p},
++		{"biscuit 6.18 with mt8163_wlan", "biscuit", "", "6.18.68-techo5-biscuit\n", "", true, true, ap618},
++		{"biscuit 6.18 without mt8163_wlan", "biscuit", "", "6.18.68-techo5-biscuit\n", "", false, false, p2p},
++		{"biscuit 6.18 with board doubt", "biscuit", "unverified", "6.18.68-techo5-biscuit\n", "", true, false, p2p},
++		{"radar 6.18 stays disabled", "radar", "", "6.18.68-techo5-radar\n", "", true, false, p2p},
++		{"radar on biscuit 6.18 kernel stays disabled", "radar", "", "6.18.68-techo5-biscuit\n", "", true, false, p2p},
++		{"generic 6.18 without techo5-biscuit", "biscuit", "", "6.18.68\n", "", true, false, p2p},
++		{"other build suffix", "biscuit", "", "6.18.68-techo5-biscuit-other", "Y", true, false, p2p},
++		{"other board", "donut", "", "6.18.68-techo5-biscuit", "Y", true, false, p2p},
++		{"stock Radar missing fix", "radar", "", "3.18.19-bt", "N", true, false, p2p},
++	} {
++		t.Run(c.name, func(t *testing.T) {
++			ok, ap := gen2Mode(c.board, c.doubt, c.release, c.marker, c.has618Wlan)
++			if ok != c.wantOK || ap != c.wantAP {
++				t.Errorf("gen2Mode() = (%v, %+v), want (%v, %+v)", ok, ap, c.wantOK, c.wantAP)
++			}
++		})
++	}
++}
+diff --git a/internal/feature/portal/plan.go b/internal/feature/portal/plan.go
+index 82a2358..a36ae18 100644
+--- a/internal/feature/portal/plan.go
++++ b/internal/feature/portal/plan.go
+@@ -73,6 +73,12 @@ const (
+ 
+ 	// wifiAPScript reloads mt76x8_wlan with RegP2pIfAtProbe 1 so ap0 appears for the sign-in hotspot.
+ 	wifiAPScript = "/etc/techo5/wifi-ap.sh"
++
++	// Mark the exclusive switch before stopping the station: a restart must undo it too.
++	wmtAPMarker = runDir + "/wmt-ap"
++
++	// dotNetScript is the Dot network launcher used to restore station Wi-Fi and DHCP after ap0.
++	dotNetScript = "/usr/local/sbin/techo5-net"
+ )
+ 
+ // apWay is how a device opens its access point: on which interface, and whether by hostapd or by
+@@ -82,15 +88,20 @@ type apWay struct {
+ 	// supplicant is wpa_supplicant (mode=2) in place of hostapd, on p2p0 after wmtWifi is told S: the
+ 	// Echo Dot 2nd gen's way (here_dot.go), proven by hand, which needs no hostapd.
+ 	supplicant bool
++	// wmtAP is Linux 6.18 MT8163 CONSYS exclusive SoftAP on ap0 via /dev/wmtWifi ("A" <-> "0"/"1"),
++	// run by hostapd with station handoff on open and teardown/cleanup.
++	wmtAP bool
+ }
+ 
+ // plan is one hotspot's settings.
+ type plan struct {
+ 	// ap is the interface the hotspot runs on (apWay.iface), and supplicant whether wpa_supplicant runs
+-	// it; wakeP2P is whether wmtWifi has to be told S first, for p2p0 to be there.
++	// it; wakeP2P is whether wmtWifi has to be told S first, for p2p0 to be there; wmtAP is whether
++	// wmtWifi switches exclusively between wlan0 STA and 6.18 ap0 SoftAP.
+ 	ap         string
+ 	supplicant bool
+ 	wakeP2P    bool
++	wmtAP      bool
+ 	ssid       string
+ 	password   string
+ 	channel    int // 1 to 11, or the link's own 5 GHz channel on a radio of one channel (band5)
+@@ -202,12 +213,17 @@ func (p plan) dnsmasqArgs() []string {
+ 	for _, s := range p.upstream {
+ 		args = append(args, "--server="+s)
+ 	}
+-	return append(args,
++	args = append(args,
+ 		"--domain-needed", "--bogus-priv",
+ 		"--dhcp-range="+p.host(10)+","+p.host(60)+",255.255.255.0,15m",
+-		"--dhcp-lease-max=16",
+-		"--dhcp-option=option:router,"+gw,
+-		"--dhcp-option=option:dns-server,"+gw,
++		"--dhcp-lease-max=16")
++	if p.wmtAP {
++		// DHCP only. Suppress dnsmasq's default router and DNS options on this isolated link.
++		args = append(args, "--port=0", "--dhcp-option=option:router", "--dhcp-option=option:dns-server")
++	} else {
++		args = append(args, "--dhcp-option=option:router,"+gw, "--dhcp-option=option:dns-server,"+gw)
++	}
++	return append(args,
+ 		"--dhcp-authoritative",
+ 		"--dhcp-leasefile="+leaseFile,
+ 		"--pid-file="+dnsmasqPid,
+@@ -266,8 +282,13 @@ func (p plan) firewall() [][]string {
+ 		w(ipt, "-N", chainIn),
+ 		w(ipt, "-A", chainIn, "-p", "udp", "--sport", "68", "--dport", "67", "-d", "255.255.255.255", "-j", "ACCEPT"),
+ 		w(ipt, "-A", chainIn, "-p", "udp", "--sport", "68", "--dport", "67", "-d", gw, "-j", "ACCEPT"),
+-		w(ipt, "-A", chainIn, "-p", "udp", "--dport", "53", "-d", gw, "-j", "ACCEPT"),
+-		w(ipt, "-A", chainIn, "-p", "tcp", "--dport", "53", "-d", gw, "-j", "ACCEPT"),
++	}
++	if !p.wmtAP {
++		rules = append(rules,
++			w(ipt, "-A", chainIn, "-p", "udp", "--dport", "53", "-d", gw, "-j", "ACCEPT"),
++			w(ipt, "-A", chainIn, "-p", "tcp", "--dport", "53", "-d", gw, "-j", "ACCEPT"))
++	}
++	rules = append(rules,
+ 		w(ipt, "-A", chainIn, "-j", "DROP"),
+ 		w(ipt, "-I", "INPUT", "1", "-i", ap, "-j", chainIn),
+ 		// The hotspot's address is not one to reach from any other side: a neighbor routing to it over
+@@ -275,8 +296,7 @@ func (p plan) firewall() [][]string {
+ 		w(ipt, "-N", chainAddr),
+ 		w(ipt, "-A", chainAddr, "-d", gw, "-j", "DROP"),
+ 		w(ipt, "-I", "INPUT", "1", "!", "-i", ap, "-j", chainAddr),
+-		w(ipt, "-N", chainFwd),
+-	}
++		w(ipt, "-N", chainFwd))
+ 	if p.route {
+ 		rules = append(rules,
+ 			w(ipt, "-A", chainFwd, "-i", ap, "-o", wan, "-s", sub, "-j", "ACCEPT"),
+diff --git a/internal/feature/portal/portal.go b/internal/feature/portal/portal.go
+index 11f521c..a9ffb3c 100644
+--- a/internal/feature/portal/portal.go
++++ b/internal/feature/portal/portal.go
+@@ -210,6 +210,7 @@ type Portal struct {
+ 	toolsAt, radioAt time.Time
+ 	want             bool // a press asked for it
+ 	cancel           bool // Cancel was pressed
++	cancelOpen       context.CancelFunc
+ 	sess             *session
+ 	sessNet          string // the network the session was opened on
+ 	lost             int    // looks in a row that found the link on another network, or none
+@@ -291,6 +292,10 @@ func (p *Portal) capableLocked() bool {
+ 	if p.tools != 1 {
+ 		return false
+ 	}
++	if p.ap.wmtAP {
++		// Never drop the station without the control node and the tools to bring it back.
++		return p.h.exists(wmtWifi) && p.h.have("killall") && p.h.have(dotNetScript)
++	}
+ 	if p.ap.supplicant {
+ 		// p2p0, or the node that makes it.
+ 		return p.h.exists("/sys/class/net/"+p.ap.iface) || p.h.exists(wmtWifi)
+@@ -309,7 +314,7 @@ func (p *Portal) capableLocked() bool {
+ // needsWifiAP is whether ap0 is absent because boot.sh loaded mt76x8_wlan with RegP2pIfAtProbe 0
+ // (wifiCfgFile) and wifiAPScript must reload the driver before planning the hotspot.
+ func (p *Portal) needsWifiAP() bool {
+-	return !p.ap.supplicant && p.ap.iface == defaultAP &&
++	return !p.ap.supplicant && !p.ap.wmtAP && p.ap.iface == defaultAP &&
+ 		!p.h.exists("/sys/class/net/"+p.ap.iface) &&
+ 		p.h.exists(wifiAPScript) && p.h.exists(wifiCfgFile)
+ }
+@@ -330,6 +335,9 @@ func (p *Portal) tablesLocked() bool {
+ 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+ 	defer cancel()
+ 	for _, t := range []string{"nat", "mangle"} {
++		if t == "nat" && p.ap.wmtAP {
++			continue // no masquerade without a concurrent station
++		}
+ 		if _, err := p.h.run(ctx, ipt, "-w", "-t", t, "-S"); err != nil {
+ 			return false
+ 		}
+@@ -375,7 +383,7 @@ func (p *Portal) StartFromButton() bool { return p.startHere() }
+ // startHere is a start asked for by somebody at the device.
+ func (p *Portal) startHere() bool {
+ 	p.mu.Lock()
+-	if !p.st.Detected || !p.capableLocked() || p.sess != nil || p.st.Hotspot.Phase == Starting || p.st.Hotspot.Phase == Running {
++	if !p.st.Detected || !p.capableLocked() || p.sess != nil || p.cancelOpen != nil || p.st.Hotspot.Phase == Starting || p.st.Hotspot.Phase == Running {
+ 		p.mu.Unlock()
+ 		return false
+ 	}
+@@ -389,11 +397,16 @@ func (p *Portal) startHere() bool {
+ // Cancel stops the hotspot, or one starting. The screen gives it up at once; the loop takes it down.
+ func (p *Portal) Cancel() {
+ 	p.mu.Lock()
++	var cancel context.CancelFunc
+ 	if ph := p.st.Hotspot.Phase; ph == Starting || ph == Running {
+ 		p.cancel, p.want = true, false
+ 		p.st.Hotspot = Hotspot{}
++		cancel = p.cancelOpen
+ 	}
+ 	p.mu.Unlock()
++	if cancel != nil {
++		cancel()
++	}
+ 	p.poke()
+ }
+ 
+@@ -439,7 +452,7 @@ func (p *Portal) poke() {
+ func (p *Portal) Run(ctx context.Context) error {
+ 	runtime.LockOSThread()
+ 	defer runtime.UnlockOSThread()
+-	cleanup(p.h, p.ap.iface)
++	cleanup(p.h, p.ap)
+ 	t := time.NewTicker(tick)
+ 	defer t.Stop()
+ 	for {
+@@ -617,6 +630,19 @@ func (p *Portal) open(ctx context.Context, now time.Time, l link) {
+ 			}
+ 		}
+ 	}
++	if p.ap.wmtAP {
++		// A second press can interrupt the waits for ap0 or hostapd. Restoration must
++		// finish independently of this context before another start may be accepted.
++		var cancel context.CancelFunc
++		ctx, cancel = context.WithCancel(ctx)
++		defer cancel()
++		p.mu.Lock()
++		p.cancelOpen = cancel
++		if p.cancel {
++			cancel()
++		}
++		p.mu.Unlock()
++	}
+ 	if err == nil {
+ 		pl, err = p.plan(ctx)
+ 	}
+@@ -630,6 +656,15 @@ func (p *Portal) open(ctx context.Context, now time.Time, l link) {
+ 		now = p.now()
+ 	}
+ 	p.mu.Lock()
++	if p.cancelOpen != nil {
++		p.cancelOpen = nil
++		if p.cancel && err != nil {
++			p.cancel = false
++			p.mu.Unlock()
++			Stopped.Emit(StopCanceled)
++			return
++		}
++	}
+ 	if err != nil {
+ 		// The network's channel or its name servers are this network's, not the radio's: the next network
+ 		// may do. Only a hotspot that would not come up stops it being offered.
+@@ -675,6 +710,25 @@ func (p *Portal) plan(ctx context.Context) (plan, error) {
+ 	if err != nil {
+ 		return plan{}, err
+ 	}
++	if _, err := lookupUser(p.h); err != nil {
++		return plan{}, err
++	}
++	var pw string
++	if speaksPassword() {
++		pw, err = newPasswordOf(spokenChars, spokenLen)
++	} else {
++		pw, err = newPassword()
++	}
++	if err != nil {
++		return plan{}, err
++	}
++	pl := plan{ssid: ssidFor(p.mac()), password: pw, subnet: sub, wan: wan, dnsUser: dnsUser, dnsGroup: dnsGroup,
++		ap: p.ap.iface, supplicant: p.ap.supplicant, wmtAP: p.ap.wmtAP, route: !p.ap.wmtAP}
++	if pl.wmtAP {
++		// The station goes away. No channel sharing, upstream DNS, sign-in exceptions or NAT.
++		pl.channel = defaultChannel
++		return pl, nil
++	}
+ 	freq := 0
+ 	if out, err := p.h.run(ctx, "iw", "dev", wan, "link"); err == nil {
+ 		freq = linkFreq(out)
+@@ -701,16 +755,6 @@ func (p *Portal) plan(ctx context.Context) (plan, error) {
+ 	if len(up) == 0 {
+ 		return plan{}, errNoNameServer
+ 	}
+-	if _, err := lookupUser(p.h); err != nil {
+-		return plan{}, err
+-	}
+-	pw, err := newPassword()
+-	if speaksPassword() {
+-		pw, err = newPasswordOf(spokenChars, spokenLen)
+-	}
+-	if err != nil {
+-		return plan{}, err
+-	}
+ 	p.mu.Lock()
+ 	at, port := p.signInAt, p.signInPort
+ 	one := p.radioLocked() == 2
+@@ -719,9 +763,8 @@ func (p *Portal) plan(ctx context.Context) (plan, error) {
+ 	if !ok {
+ 		return plan{}, errChannel
+ 	}
+-	pl := plan{signInHost: at, signInPort: port, ssid: ssidFor(p.mac()), password: pw, channel: ch, band5: band5, subnet: sub, wan: wan,
+-		upstream: up, wanGateway: gw, lan: lan, signIn: p.signInAddrs(ctx, at, port, up),
+-		dnsUser: dnsUser, dnsGroup: dnsGroup, route: true, ap: p.ap.iface, supplicant: p.ap.supplicant}
++	pl.channel, pl.band5, pl.upstream, pl.wanGateway, pl.lan = ch, band5, up, gw, lan
++	pl.signInHost, pl.signInPort, pl.signIn = at, port, p.signInAddrs(ctx, at, port, up)
+ 	switch {
+ 	case p.h.exists("/sys/class/net/" + p.ap.iface):
+ 	case p.ap.supplicant:
+@@ -878,7 +921,7 @@ func (p *Portal) keep(ctx context.Context, now time.Time, l link, canceled bool)
+ 		// A Cancel since step looked: it cleared Until, so it is not the time running out.
+ 		canceled, p.cancel = true, false
+ 	}
+-	if l.network != sessNet {
++	if s.pl.route && l.network != sessNet {
+ 		p.lost++
+ 	} else {
+ 		p.lost = 0
+@@ -912,7 +955,7 @@ func (p *Portal) keep(ctx context.Context, now time.Time, l link, canceled bool)
+ 			why = err.Error()
+ 		}
+ 	}
+-	if why == "" {
++	if why == "" && s.pl.route {
+ 		switch a := p.check(ctx); {
+ 		case a.v == online:
+ 			why, next = "online", Online
+diff --git a/internal/feature/portal/session.go b/internal/feature/portal/session.go
+index 74fbe53..33f8303 100644
+--- a/internal/feature/portal/session.go
++++ b/internal/feature/portal/session.go
+@@ -106,6 +106,11 @@ func (s *session) open(ctx context.Context) error {
+ 			return err
+ 		}
+ 	}
++	if pl.wmtAP {
++		if err := enterWmtAP(ctx, h); err != nil {
++			return err
++		}
++	}
+ 	p, err := s.startAP()
+ 	if err != nil {
+ 		return err
+@@ -164,6 +169,13 @@ func (s *session) open(ctx context.Context) error {
+ 		return err
+ 	}
+ 	s.dnsmasq = d
++	select {
++	case <-d.exited():
++		return errors.New("portal: dnsmasq stopped before serving DHCP")
++	case <-ctx.Done():
++		return ctx.Err()
++	default:
++	}
+ 	return nil
+ }
+ 
+@@ -422,7 +434,7 @@ func (s *session) teardown() {
+ 		if s.forward != nil {
+ 			_ = s.h.write(ipForward, s.forward, 0o644)
+ 		}
+-		undo(s.h, s.pl.ap, s.forward != nil && strings.TrimSpace(string(s.forward)) == "0")
++		undo(s.h, s.pl.ap, s.forward != nil && strings.TrimSpace(string(s.forward)) == "0", s.pl.wmtAP)
+ 	})
+ }
+ 
+@@ -442,7 +454,7 @@ func step(h host, r []string) error {
+ // and says so; wantOff is whether it was off before. Forwarding that was on before is somebody else's,
+ // and the fence goes with the rest. The folder in /run goes only once every chain is gone, so a teardown that could not finish
+ // is finished by the next start (cleanup); the password's file goes in any case.
+-func undo(h host, ap string, wantOff bool) {
++func undo(h host, ap string, wantOff, wmtAP bool) {
+ 	_ = step(h, []string{"ip", "addr", "flush", "dev", ap})
+ 	if ap != p2pAP {
+ 		// p2p0 stays as its driver made it: it is told nothing again until a restart.
+@@ -474,7 +486,10 @@ func undo(h host, ap string, wantOff bool) {
+ 	_ = h.removeAll(apSupCtrl)
+ 	_ = h.removeAll(dnsmasqConf)
+ 	_ = h.removeAll(leaseFile)
+-	if whole && !keepGuard && !h.exists(madeAP) {
++	if wmtAP && h.exists(wmtAPMarker) {
++		restoreWmtSTA(h)
++	}
++	if whole && !keepGuard && !h.exists(madeAP) && !(wmtAP && h.exists(wmtAPMarker)) {
+ 		_ = h.removeAll(runDir)
+ 	} else if !whole {
+ 		slog.Warn("portal: some of the hotspot's firewall could not be taken out; the next start tries again")
+@@ -486,7 +501,7 @@ func undo(h host, ap string, wantOff bool) {
+ // down. Nothing is done where nothing was left (no runDir), so a start without one runs no commands.
+ // ip_forward goes back to what the hotspot found, or off when that was not kept: the device forwards
+ // nothing of its own.
+-func cleanup(h host, ap string) {
++func cleanup(h host, ap apWay) {
+ 	if !h.exists(runDir) {
+ 		return
+ 	}
+@@ -495,10 +510,16 @@ func cleanup(h host, ap string) {
+ 	// Only the access point's: endLeftover ends a process whose command line names this package's
+ 	// files, never the station's wpa_supplicant.
+ 	h.endLeftover(apSupPid, "wpa_supplicant")
++	if ap.wmtAP {
++		// This mode never changes forwarding. A stale marker alone on another board
++		// must never be enough to write to /dev/wmtWifi.
++		undo(h, ap.iface, false, true)
++		return
++	}
+ 	was, err := h.read(forwardWas)
+ 	if err != nil || len(strings.TrimSpace(string(was))) != 1 {
+ 		was = []byte("0\n")
+ 	}
+ 	_ = h.write(ipForward, was, 0o644)
+-	undo(h, ap, strings.TrimSpace(string(was)) == "0")
++	undo(h, ap.iface, strings.TrimSpace(string(was)) == "0", false)
+ }
+diff --git a/internal/feature/portal/session_test.go b/internal/feature/portal/session_test.go
+index abc16c5..112452f 100644
+--- a/internal/feature/portal/session_test.go
++++ b/internal/feature/portal/session_test.go
+@@ -179,14 +179,14 @@ func TestGuard(t *testing.T) {
+ // back and takes the rest away. With nothing left, it runs nothing.
+ func TestCleanup(t *testing.T) {
+ 	f := newFakeHost()
+-	cleanup(f, defaultAP)
++	cleanup(f, apWay{iface: defaultAP})
+ 	if len(f.commands()) != 0 || len(f.ended) != 0 {
+ 		t.Errorf("cleanup with nothing left ran %v", f.commands())
+ 	}
+ 	f.files[runDir] = nil
+ 	f.files[ipForward] = []byte("1\n") // and nothing kept of what it was: off, as the device has it
+ 	f.held = true
+-	cleanup(f, defaultAP)
++	cleanup(f, apWay{iface: defaultAP})
+ 	if !slices.Equal(f.ended, []string{"dnsmasq", "hostapd", "wpa_supplicant"}) {
+ 		t.Errorf("leftovers stopped: %v", f.ended)
+ 	}
+@@ -1063,7 +1063,7 @@ func TestMadeAPThatStays(t *testing.T) {
+ 		t.Error("the mark went with ap0 still there")
+ 	}
+ 	f.failCmd = ""
+-	cleanup(f, defaultAP)
++	cleanup(f, apWay{iface: defaultAP})
+ 	if _, err := f.read(madeAP); err == nil {
+ 		t.Error("cleanup left the mark after ap0 went")
+ 	}
+diff --git a/internal/feature/portal/wmt.go b/internal/feature/portal/wmt.go
+new file mode 100644
+index 0000000..0e690ef
+--- /dev/null
++++ b/internal/feature/portal/wmt.go
+@@ -0,0 +1,92 @@
++package portal
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"log/slog"
++	"syscall"
++	"time"
++)
++
++// The MT8163 needs time after power-off before taking the next mode. Shortened in tests.
++var wmtSettle = 350 * time.Millisecond
++
++func waitWmtInterface(ctx context.Context, h host, iface string, present bool) error {
++	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
++	defer cancel()
++	for h.exists("/sys/class/net/"+iface) != present {
++		select {
++		case <-ctx.Done():
++			return fmt.Errorf("portal: waiting for %s: %w", iface, ctx.Err())
++		case <-time.After(100 * time.Millisecond):
++		}
++	}
++	return ctx.Err()
++}
++
++// enterWmtAP runs after the fence is in place. Mark before touching wlan0 so even
++// a daemon killed between station shutdown and AP startup will restore the station.
++func enterWmtAP(ctx context.Context, h host) error {
++	if err := ctx.Err(); err != nil {
++		return err
++	}
++	if !h.exists(wmtWifi) || !h.exists("/sys/class/net/wlan0") {
++		return errors.New("portal: missing Wi-Fi station or control node")
++	}
++	if err := h.write(wmtAPMarker, nil, 0o600); err != nil {
++		return err
++	}
++	// As in techo5-net restart, either station process may already be gone.
++	_, _ = h.run(ctx, "killall", "udhcpc", "wpa_supplicant")
++	if _, err := h.run(ctx, "ip", "addr", "flush", "dev", "wlan0"); err != nil {
++		return err
++	}
++	if _, err := h.run(ctx, "ip", "link", "set", "wlan0", "down"); err != nil {
++		return err
++	}
++	if err := ctx.Err(); err != nil {
++		return err
++	}
++	err := h.write(wmtWifi, []byte("A"), 0o200)
++	if errors.Is(err, syscall.EBUSY) || errors.Is(err, syscall.EAGAIN) {
++		// A busy station may first need a power cycle.
++		if err := h.write(wmtWifi, []byte("0"), 0o200); err != nil {
++			return err
++		}
++		select {
++		case <-ctx.Done():
++			return ctx.Err()
++		case <-time.After(wmtSettle):
++		}
++		err = h.write(wmtWifi, []byte("A"), 0o200)
++	}
++	if err != nil {
++		return fmt.Errorf("portal: switching Wi-Fi to AP mode: %w", err)
++	}
++	return waitWmtInterface(ctx, h, defaultAP, true)
++}
++
++// Recovery is independent of cancellation. Keep the marker if the driver or the
++// station launcher fails, so startup cleanup will try again. Never log its output.
++func restoreWmtSTA(h host) {
++	if !h.exists(wmtWifi) {
++		slog.Warn("portal: missing Wi-Fi control node during station recovery")
++		return
++	}
++	ctx := context.Background()
++	_ = h.write(wmtWifi, []byte("0"), 0o200)
++	down := waitWmtInterface(ctx, h, defaultAP, false)
++	time.Sleep(wmtSettle)
++	_ = h.write(wmtWifi, []byte("1"), 0o200)
++	up := waitWmtInterface(ctx, h, "wlan0", true)
++	_ = step(h, []string{"ip", "link", "set", "wlan0", "up"})
++	// techo5-net allows 45s to associate and 54s for a lease.
++	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
++	defer cancel()
++	if _, err := h.run(ctx, dotNetScript, "restart"); err != nil || up != nil || down != nil {
++		slog.Warn("portal: Wi-Fi station recovery incomplete")
++		return
++	}
++	_ = h.removeAll(wmtAPMarker)
++}

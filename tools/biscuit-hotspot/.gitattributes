@@ -1,0 +1,2 @@
+# Unified diff context starts with a space, even on empty or tab-indented Go lines.
+echod.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab
