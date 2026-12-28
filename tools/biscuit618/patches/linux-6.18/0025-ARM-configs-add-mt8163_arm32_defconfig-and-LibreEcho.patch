@@ -1,0 +1,1309 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: aslater3 <34077387+aslater3@users.noreply.github.com>
+Date: Tue, 20 Oct 2026 14:09:37 +0000
+Subject: [PATCH 25/40] ARM: configs: add mt8163_arm32_defconfig and LibreEcho
+ fragments
+
+Production defconfig, audio/thermal config fragments and their docs, and
+the defconfig/DTS contract tests (pstore, ramoops, mute lamp, Bluetooth).
+
+Imported from LibreEcho-Linux-6.1 ac890a53b229.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/Documentation/arch/arm/libreecho-mt8163-defconfig.md b/Documentation/arch/arm/libreecho-mt8163-defconfig.md
+new file mode 100644
+--- /dev/null
++++ b/Documentation/arch/arm/libreecho-mt8163-defconfig.md
+@@ -0,0 +1,18 @@
++# LibreEcho MT8163 ARM32 defconfig provenance
++
++`arch/arm/configs/mt8163_arm32_defconfig` is generated with Linux 6.1
++`make savedefconfig` from the accepted prepared build output
++`pipeline/work/kernel61-bind-build/.config`. It is not copied from the legacy
++Linux 3.18 `LibreEcho-Platform` defconfig.
++
++Regenerate from a verified Linux 6.1 build output with:
++
++```sh
++make -C . O=/path/to/output ARCH=arm \
++  CROSS_COMPILE=/usr/bin/arm-linux-gnueabihf- savedefconfig
++cp /path/to/output/defconfig arch/arm/configs/mt8163_arm32_defconfig
++```
++
++The production audio fragment remains separate in
++`arch/arm/configs/libreecho_mt8163_audio.config` and must be merged before
++`olddefconfig`.
+diff --git a/Documentation/arch/arm/libreecho-thermal.md b/Documentation/arch/arm/libreecho-thermal.md
+new file mode 100644
+--- /dev/null
++++ b/Documentation/arch/arm/libreecho-thermal.md
+@@ -0,0 +1,323 @@
++# LibreEcho MT8163 thermal policy
++
++An evaluation of the thermal behaviour this tree inherited, what is wrong with
++it, and the policy replacing it. Everything below is read out of the source; the
++section at the end lists what still needs measuring on hardware and why that
++part is not in this change.
++
++## What the inherited configuration actually does
++
++Two independent things are described in the device tree, and only one of them
++can act.
++
++### The control path
++
++`cpu-thermal` is the only zone that can throttle anything.
++
++| Property | Value |
++|---|---|
++| Sensor | `mediatek,mt8163-thermal`, the SoC junction sensor |
++| Reported temperature | the **maximum** of the SoC's five internal sensors |
++| Passive trip | 84.904 C, hysteresis 2 C |
++| Critical trip | 117.000 C |
++| Cooling devices | `cpu0`–`cpu3` via cpufreq, seven OPPs, 600 MHz – 1.3 GHz |
++| Thermal governor | `step_wise` (Kconfig default; nothing overrides it) |
++| Reaction | polling only, every 1000 ms |
++
++`mtk_thermal.c` fills in exactly one operation:
++
++```c
++static const struct thermal_zone_device_ops mtk_thermal_ops = {
++	.get_temp = mtk_read_temp,
++};
++```
++
++There is no `.set_trips`, so the interrupt the sensor node declares is never
++used to signal a trip crossing. Polling is the only way a trip is ever noticed,
++which makes `polling-delay-passive` the entire reaction time of the system.
++
++### The telemetry path
++
++Three `amazon,virtual_sensor_thermistor` nodes sit on AUXADC channels 0, 12 and
++13 and register as zones `mtkts_bts0`–`mtkts_bts2`. They cannot participate in
++throttling, and this is structural rather than a matter of configuration:
++
++```c
++sensor->tzd = thermal_zone_device_register(zone_name, 0, 0, sensor,
++					   &amazon_thermistor_tz_ops,
++					   NULL, 0, 0);
++```
++
++`trips = 0`, `mask = 0`, `tzp = NULL`, `passive_delay = 0`, `polling_delay = 0`.
++No trip points exist to cross and the zones are never polled.
++
++Worse, the number they reported was not a temperature. `get_temp` applied the
++vendor virtual-sensor transform:
++
++```
++temp = weight/1000 * EMA(raw - offset)
++```
++
++With this board's parameters — offset 9 or 10 C, weight 200 — that is
++`0.2 * (T - 9 C)`. A thermistor sitting at 70 C reported **12 C**. The value is
++a single sensor's weighted *contribution* to a virtual sensor, which the vendor
++design sums across the board thermistors and the SoC sensor to estimate
++enclosure temperature; the weights only reach unity once the aggregate that
++consumes them exists, and no such aggregate exists in this tree.
++
++The result passed every plausibility check anything might apply — it is inside
++the `-40..150` range LibreEcho-UI's `read_temperature()` accepts, and the zone
++type `mtkts_bts0` matches the `mtk` substring that function looks for. A wrong
++number that looks reasonable is worse than an obviously broken one.
++
++This is the reason no enclosure-temperature trip could be set: a trip point on a
++sensor reporting `0.2 * (T - 9)` is meaningless. The fix is in this change —
++the thermal zone now reports the true temperature off the NCP15XH103 curve,
++while the per-device sysfs `temp` and `params` attributes keep the vendor
++transform for the tooling that expects that exact number.
++
++## The problems
++
++**1. The two comments did not match the trips they described.** `0x14ba8` is
++84.904 C beside a comment reading `85 C`, and `0x1c908` is 117 C beside a comment
++reading `115 C`.
++
++The second looked like a transcription slip — exactly one hysteresis step apart.
++It is not. Amazon's `thermal.conf` for the same SoC gives its CPU zone an
++emergency trip of exactly `117000`, wired to `mtktscpu-sysrst`, above a shutdown
++cooler at `100000`. Both values are inherited and correct; only the comments
++beside them were wrong. Hand-written hex is why nobody noticed.
++
++**2. One second is a long reaction time when polling is the only path.**
++`step_wise` moves exactly one cooling state per poll. With seven OPPs, walking
++from 1.3 GHz to 600 MHz took six seconds — and coming back up took six more.
++For a device whose entire purpose is answering inside a second, that recovery
++cost matters as much as the protection: a brief thermal excursion left the CPU
++slow for seconds after the heat was gone.
++
++**3. Nothing protects the temperature a person can feel.** Junction temperature
++is the only input to the control loop. The relationship between a 28 nm SoC die
++at 85 C and the outside of a sealed plastic cylinder is not fixed — it depends
++on ambient temperature and on how long the load has been sustained. The vendor
++design addressed exactly this with the virtual sensor; this tree has the
++thermistors that would feed it and no zone that consumes them.
++
++**4. The CPU never clocks down on its own.** The defconfig sets
++`CONFIG_CPU_FREQ_DEFAULT_GOV_PERFORMANCE=y`, so all four cores sit at 1.3 GHz
++whenever the thermal governor is not holding them lower. The device spends
++almost all of its life idle, waiting for a wake word, and generates heat
++throughout at the top of the OPP table. Thermal throttling is the *only*
++mechanism that ever lowers the clock.
++
++A side effect worth recording: `ttsd`'s `cpu_boost_begin()` reads the current
++governor, skips any CPU already set to `performance`, and so does nothing at all
++on this platform. The boost it implements is unreachable because the boosted
++state is already the permanent one.
++
++**5. Zone selection in userspace is ambiguous.** `read_temperature()` in
++LibreEcho-UI walks `thermal_zone0..15` and returns the first zone whose type
++contains `cpu`, `soc`, `mtk` or `thermal`. `mtkts_bts0` contains `mtk`. The
++DT-declared `cpu-thermal` zone registers first today so the correct zone wins,
++but the tie is broken by probe order rather than by intent.
++
++## The policy in this change
++
++Three device-tree properties, and nothing else — the compiled tree differs in
++exactly those three values and is byte-identical everywhere else.
++
++| Property | Was | Now | Why |
++|---|---|---|---|
++| `polling-delay-passive` | 1000 ms | 250 ms | Polling is the only reaction path. Traverses the OPP range in 1.5 s instead of 6 s, in both directions — and 250 ms is the vendor's own poll interval for this zone. |
++| passive trip | 84.904 C | 85.000 C | The value it always claimed. |
++
++The critical trip stays at 117 C. The comment beside it is corrected instead.
++
++`polling-delay` — the interval below every trip, where the device spends nearly
++all of its time — stays at 1000 ms. Only the passive interval is shortened, so
++the extra register reads happen exclusively while the part is already hot.
++
++Temperatures are now decimal. Both original errors were hex literals that
++disagreed with the comment beside them, and decimal removes the step where that
++can happen again.
++
++## What is deliberately not here
++
++Three larger changes follow from the evaluation above. Each depends on knowing
++the device's real thermal envelope, and none of them should be chosen from
++first principles:
++
++- **Enclosure-temperature trips.** The sensors now report real temperatures, so
++  trips have become possible; choosing their values has not. It also needs the
++  driver converted to `devm_thermal_of_zone_register()` so the zones can be
++  described in the device tree with trips and a poll interval. A
++  skin-temperature limit picked without measuring the enclosure is a guess with
++  a safety label on it, so the values wait for the characterisation below.
++- **A different cpufreq governor.** `schedutil` would stop the device idling at
++  1.3 GHz, but it trades idle heat against the ramp latency at the start of a
++  voice turn, and this device has a sub-second response budget. That trade needs
++  the latency measured on both sides, not asserted.
++## The measured envelope
++
++Taken on hardware over ADB: 60 s idle, 300 s of four-core load, 120 s cooldown,
++sampled every 2 s.
++
++| | Junction | Notes |
++|---|---|---|
++| Idle | **66.7 C** mean (65.3–71.8) | CPU 100 % idle, all four cores pinned at 1.3 GHz |
++| Sustained four-core load | **81.5 C** steady, 81.9 peak | reached 90 % of the rise by t+150 s |
++| Cooldown | 81.4 → 68.8 C in 120 s | |
++| Board thermistor `bts0` | 22.1 → 30.0 C | true value, transform inverted |
++
++**The passive trip never fired.** `cooling_device0/cur_state` stayed at 0 for the
++entire run and the cores never left 1.3 GHz. Peak came 3.1 C short of the 85 C
++trip, so on this workload the control loop is decorative.
++
++The idle figure is the striking one: 66.7 C with the CPU 100 % idle. Nothing is
++computing — that is the cost of holding four cores at their top OPP.
++
++## What the vendor does, for comparison
++
++From a stock Echo Dot 2nd Gen dump (`biscuit`, same MT8163, different board).
++`thermal.policy.conf` is plaintext; `thermal.conf` is obfuscated with a
++per-line `c[i] - (i mod 10)` shift and decodes cleanly.
++
++The kernel zone ladder, `/proc/driver/thermal/tzcpu`:
++
++| Trip | Cooler |
++|---|---|
++| 117000 | `mtktscpu-sysrst` — emergency reset |
++| 100000 | `mtk-cl-shutdown00` |
++| 95000 | `cpu02` |
++| 90000 | `cpu_adaptive_0` |
++| 76000 | `cpu_adaptive_1` |
++| **67000** | `cpu_adaptive_2` |
++
++Poll interval: **250**.
++
++Two things fall out of this. The 117 C critical trip in our tree is not a
++transcription error — it is exactly the vendor's emergency trip. And 250 ms,
++arrived at here from the step_wise reasoning above, is exactly the vendor's poll
++interval for the same zone.
++
++Above that sits a second layer this tree has no equivalent of: `ace_thermald`
++running `thermal.policy.conf`, which throttles on **skin temperature** from a
++`tmp103` sensor across seven trips from 56.5 C to 60.0 C, allocating a power
++budget (2950 → 251 mW) rather than capping frequency.
++
++### What that comparison implies
++
++Measured against the vendor's own ladder, our device would have been throttling
++for **92 %** of the run at the 67 C trip and **62 %** at the 76 C trip. It
++throttled for 0 % of it. Even at idle, 66.7 C sits essentially on the vendor's
++first throttle point.
++
++Two caveats keep this from being a straight verdict. `biscuit` is a Dot — a puck
++with far less thermal mass than this cylinder — and its aggressive band is partly
++about the skin temperature of something people pick up. And its coolers allocate
++a power budget, which degrades far more gently than walking the OPP table.
++
++So the vendor numbers are not values to copy. What they establish is that 85 C
++as the single throttle point is far more permissive than the people who designed
++the hardware intended, and that the gap is large enough to be deliberate rather
++than incidental.
++
++## What mainline does, and what this tree now mirrors
++
++MT8163 was never upstreamed — mainline 6.1 has no `mt8163.dtsi`. Its closest
++relatives are `mt8173` (same era, same V1 thermal controller in `mtk_thermal.c`)
++and `mt8183`. Both describe their CPU zone the same way:
++
++| | mt8173 | mt8183 | vendor `biscuit` | this tree, before |
++|---|---|---|---|---|
++| first response | `threshold` **68000** | `threshold` **68000** | `cpu_adaptive_2` **67000** | — |
++| control target | `target` 85000 | `target` 80000 | ladder to 95000 | single trip 84904 |
++| critical | 115000 | 115000 | **117000** | 117000 |
++| passive poll | 1000 | 100 | **250** | 1000 |
++| power model | `sustainable-power`, `dynamic-power-coefficient` | same | `thermal_budget` in mW | none |
++
++That table resolves the trip-comment mystery completely. **115000 is mainline's
++critical and 117000 is the vendor's.** Whoever wrote this zone took mainline's
++structure — hence a comment reading `115 C` — and the vendor's value. Both
++numbers were real; they came from different places.
++
++It also shows what was dropped. Mainline's zone has *two* passive trips, and the
++naming is not decorative: `threshold` is where control begins and `target` is
++the temperature the governor regulates toward, which is the `power_allocator`
++(IPA) contract. Along with `sustainable-power` and `contribution`, mainline's
++zone is built for a power-budget governor — the same approach the vendor takes
++with `thermal_budget` and its `cpu_adaptive_*` coolers in milliwatts. This tree
++kept `target`, dropped `threshold`, dropped the power model, and ran step_wise.
++
++### The mirror
++
++- **`dynamic-power-coefficient = <263>`** on all four CPUs — mainline's figure
++  for the mt8173's A53 cluster, the same core on the same process generation.
++  It cross-checks against Amazon: 263 uW/MHz/V² puts four cores at 1216 MHz on
++  1.25 V at 1999 mW, and the vendor's second `thermal_budget` step is 1958 mW.
++- **`threshold` at 68000**, unmapped, exactly as mainline leaves it.
++- **`target` at 80000**, carrying the cooling map — mt8183's figure, and just
++  under the 81.5 C this board reaches on sustained load. It is the first trip in
++  this tree that will actually engage.
++- **`sustainable-power = <2000>`**, a little under the ~2311 mW four cores draw
++  at 1.3 GHz. Needs confirming on hardware.
++- `CONFIG_ENERGY_MODEL` and `CONFIG_THERMAL_GOV_POWER_ALLOCATOR`, in a new
++  `libreecho_mt8163_thermal.config`.
++
++### Why the default governor is deliberately left alone
++
++`thermal_zone_device_register()` treats a failed governor bind as fatal to the
++zone — it jumps straight to `unregister`. `power_allocator_bind()` calls
++`check_power_actors()`, which fails unless every cooling device attached to the
++zone exposes a power model. So making IPA the default means that if the energy
++model does not come up for any reason, the whole `cpu-thermal` zone disappears,
++taking the critical trip with it. That is worse than the problem being solved,
++and it cannot be verified without booting the result.
++
++step_wise therefore stays the default. It still throttles at `target`, which is
++already an improvement on a trip that never fired, and `threshold` stays
++unmapped so it cannot cap the clock at idle — the device idles at 66.7 C, astride
++that trip. Switching one zone is reversible at runtime and a failed switch falls
++back rather than unregistering:
++
++```sh
++echo power_allocator > /sys/class/thermal/thermal_zone0/policy
++```
++
++Flipping the compiled default is a one-line change to the fragment once that has
++been confirmed on hardware.
++
++## Still open
++
++- **Confirming the mirror on hardware.** None of it has been booted.
++  `sustainable-power` in particular is an estimate from the power model and one
++  characterisation run, and IPA's behaviour at `threshold` is the whole reason
++  68 C is safe to declare — both need watching on a real device before the
++  default governor is flipped.
++- **A different cpufreq governor.** Worth more than the trip values --- 66.7 C at
++  100 % idle is paid continuously for nothing. But `scaling_available_governors`
++  reads `performance` and nothing else: no other governor is compiled in, so
++  this is a kernel config change and a reflash, not a sysfs write. `ttsd`'s
++  `cpu_boost_begin()` is doubly dead as a result --- the boosted state is already
++  permanent, and there is no other governor it could have come from.
++- **Enclosure-temperature protection.** The sensors report real temperatures as
++  of this change, so trips are now possible. Two of the three thermistors read
++  -19.0 C and are almost certainly unpopulated; `bts0` tracks ambient and rose
++  only 8 C across a run that moved the junction 15 C, so it is a poor proxy for
++  the die and a reasonable one for the room. There is no `tmp103` on this board.
++
++### Reproducing the measurement
++
++```sh
++# Junction and all three board thermistors, once a second.
++while :; do
++  printf '%s' "$(date +%s)"
++  for z in /sys/class/thermal/thermal_zone*; do
++    printf ' %s=%s' "$(cat "$z/type")" "$(cat "$z/temp")"
++  done
++  printf ' khz=%s\n' "$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq)"
++  sleep 1
++done
++```
++
++Write only to `/tmp`. `/data` has a strict allowlist and an unexpected file
++there halts every service on the next boot, in both A/B slots.
+diff --git a/arch/arm/configs/libreecho_mt8163_audio.config b/arch/arm/configs/libreecho_mt8163_audio.config
+new file mode 100644
+--- /dev/null
++++ b/arch/arm/configs/libreecho_mt8163_audio.config
+@@ -0,0 +1,13 @@
++# Radar-Puffin MT8163 playback and nine-channel microphone capture.
++CONFIG_SOUND=y
++CONFIG_SND=y
++CONFIG_SND_PCM=y
++CONFIG_SND_SOC=y
++CONFIG_SND_SOC_MT8163=y
++CONFIG_SND_SOC_MT8163_RADAR_PUFFIN=y
++CONFIG_SND_SOC_AMZN_MT8163_SPI_AUDIO=y
++CONFIG_SND_SOC_TLV320AIC32X4=y
++CONFIG_SND_SOC_TLV320AIC32X4_PRB25_DIAG=y
++CONFIG_SND_SOC_TLV320AIC32X4_I2C=y
++CONFIG_SND_SOC_TLV320AIC3101_AMAZON=y
++CONFIG_SND_SOC_8_MICS=y
+diff --git a/arch/arm/configs/libreecho_mt8163_thermal.config b/arch/arm/configs/libreecho_mt8163_thermal.config
+new file mode 100644
+--- /dev/null
++++ b/arch/arm/configs/libreecho_mt8163_thermal.config
+@@ -0,0 +1,27 @@
++# Radar-Puffin MT8163 thermal control.
++#
++# The energy model is what makes cpufreq cooling a power actor; without it
++# power_allocator refuses to bind. Combined with dynamic-power-coefficient in
++# the device tree, this gives the CPU cooling device a power model.
++CONFIG_ENERGY_MODEL=y
++CONFIG_THERMAL_GOV_POWER_ALLOCATOR=y
++
++# Deliberately NOT CONFIG_THERMAL_DEFAULT_GOV_POWER_ALLOCATOR.
++#
++# thermal_zone_device_register() treats a failed governor bind as fatal to the
++# zone -- it jumps straight to unregister -- so if the energy model does not
++# come up for any reason, making power_allocator the default would take the
++# whole cpu-thermal zone with it, including the critical trip. That is worse
++# than the problem being solved.
++#
++# step_wise stays the default, which keeps the safe path at boot and still
++# throttles at the target trip. Switching a single zone is reversible at
++# runtime, and a failed switch falls back to the previous governor rather than
++# unregistering anything:
++#
++#     echo power_allocator > /sys/class/thermal/thermal_zone0/policy
++#
++# Flip the default here once that has been confirmed on hardware.
++CONFIG_THERMAL_GOV_STEP_WISE=y
++CONFIG_MTK_THERMAL=y
++CONFIG_MTK_SOC_THERMAL=y
+diff --git a/arch/arm/configs/libreecho_mt8163_thermistor.config b/arch/arm/configs/libreecho_mt8163_thermistor.config
+new file mode 100644
+--- /dev/null
++++ b/arch/arm/configs/libreecho_mt8163_thermistor.config
+@@ -0,0 +1,5 @@
++# Radar-Puffin/Giza MT8163 AUXADC-backed virtual thermistors.
++CONFIG_THERMAL=y
++CONFIG_IIO=y
++CONFIG_MEDIATEK_MT6577_AUXADC=y
++CONFIG_AMAZON_VIRTUAL_SENSOR_THERMISTOR=y
+diff --git a/arch/arm/configs/mt8163_arm32_defconfig b/arch/arm/configs/mt8163_arm32_defconfig
+new file mode 100644
+--- /dev/null
++++ b/arch/arm/configs/mt8163_arm32_defconfig
+@@ -0,0 +1,175 @@
++# CONFIG_LOCALVERSION_AUTO is not set
++CONFIG_NO_HZ_IDLE=y
++CONFIG_HIGH_RES_TIMERS=y
++CONFIG_PREEMPT=y
++CONFIG_IKCONFIG=y
++CONFIG_IKCONFIG_PROC=y
++CONFIG_BLK_DEV_INITRD=y
++CONFIG_CC_OPTIMIZE_FOR_SIZE=y
++# CONFIG_SYSFS_SYSCALL is not set
++# CONFIG_SIGNALFD is not set
++# CONFIG_TIMERFD is not set
++# CONFIG_EVENTFD is not set
++# CONFIG_AIO is not set
++# CONFIG_IO_URING is not set
++# CONFIG_ADVISE_SYSCALLS is not set
++# CONFIG_MEMBARRIER is not set
++# CONFIG_RSEQ is not set
++CONFIG_EMBEDDED=y
++CONFIG_ARCH_MEDIATEK=y
++CONFIG_SMP=y
++CONFIG_ARM_PSCI=y
++CONFIG_HIGHMEM=y
++CONFIG_CMDLINE="clk_ignore_unused"
++CONFIG_CMDLINE_EXTEND=y
++CONFIG_CPU_FREQ=y
++CONFIG_CPU_FREQ_DEFAULT_GOV_PERFORMANCE=y
++CONFIG_CPUFREQ_DT=y
++CONFIG_VFP=y
++CONFIG_NEON=y
++CONFIG_KERNEL_MODE_NEON=y
++# CONFIG_SECCOMP is not set
++# CONFIG_STACKPROTECTOR is not set
++# CONFIG_COREDUMP is not set
++# CONFIG_COMPAT_BRK is not set
++# CONFIG_VM_EVENT_COUNTERS is not set
++CONFIG_NET=y
++CONFIG_PACKET=y
++CONFIG_UNIX=y
++CONFIG_INET=y
++CONFIG_IP_MULTICAST=y
++CONFIG_BT=y
++CONFIG_BT_BREDR=y
++CONFIG_BT_LE=y
++CONFIG_BT_RFCOMM=y
++CONFIG_BT_RFCOMM_TTY=y
++CONFIG_BT_BNEP=y
++CONFIG_BT_BNEP_MC_FILTER=y
++CONFIG_BT_BNEP_PROTO_FILTER=y
++CONFIG_BT_HIDP=y
++CONFIG_CFG80211_CERTIFICATION_ONUS=y
++CONFIG_CFG80211_WEXT=y
++# CONFIG_CFG80211_REQUIRE_SIGNED_REGDB is not set
++# CONFIG_CFG80211_CRDA_SUPPORT is not set
++CONFIG_RFKILL=y
++CONFIG_DEVTMPFS=y
++CONFIG_DEVTMPFS_MOUNT=y
++# CONFIG_STANDALONE is not set
++# CONFIG_PREVENT_FIRMWARE_BUILD is not set
++CONFIG_EXTRA_FIRMWARE=""
++# FPGA firmware is provided at runtime.
++# CONFIG_ALLOW_DEV_COREDUMP is not set
++CONFIG_BLK_DEV_LOOP=y
++CONFIG_AMZ_PRIVACY=y
++CONFIG_MTK_MT8163_CONSYS=y
++CONFIG_IDME=y
++CONFIG_MTK_BTIF=y
++CONFIG_MTK_COMBO_BT=y
++CONFIG_MTK_MT8163_BLUEZ_HCI=y
++CONFIG_MTK_WIFI_ANTENNA_SWITCH=y
++CONFIG_MTK_WIFI_ANTENNA_SELECT=y
++CONFIG_INPUT_EVDEV=y
++CONFIG_KEYBOARD_GPIO=y
++CONFIG_KEYBOARD_MTK_PMIC=y
++# CONFIG_VT is not set
++CONFIG_SERIAL_8250=y
++CONFIG_SERIAL_8250_CONSOLE=y
++CONFIG_SERIAL_8250_MT6577=y
++CONFIG_SERIAL_OF_PLATFORM=y
++# CONFIG_HW_RANDOM is not set
++# CONFIG_DEVMEM is not set
++# CONFIG_RANDOM_TRUST_CPU is not set
++# CONFIG_RANDOM_TRUST_BOOTLOADER is not set
++CONFIG_I2C=y
++CONFIG_I2C_CHARDEV=y
++CONFIG_I2C_MT65XX=y
++CONFIG_SPI=y
++CONFIG_SPI_MT65XX=y
++CONFIG_POWER_RESET=y
++CONFIG_POWER_RESET_MT6323=y
++CONFIG_POWER_SUPPLY=y
++CONFIG_CHARGER_BQ24190=y
++CONFIG_SENSORS_TMP103=y
++CONFIG_THERMAL=y
++CONFIG_CPU_THERMAL=y
++CONFIG_MTK_THERMAL=y
++CONFIG_MTK_SOC_THERMAL=y
++CONFIG_WATCHDOG=y
++CONFIG_MFD_MT6397=y
++CONFIG_REGULATOR_FIXED_VOLTAGE=y
++CONFIG_REGULATOR_MT6323=y
++CONFIG_SOUND=y
++CONFIG_SND=y
++CONFIG_SND_HRTIMER=y
++CONFIG_SND_SEQUENCER=y
++CONFIG_SND_SOC=y
++CONFIG_SND_SOC_AMZN_MT8163_SPI_AUDIO=y
++CONFIG_SND_SOC_MT8163=y
++CONFIG_SND_SOC_MT8163_RADAR_PUFFIN=y
++CONFIG_SND_SOC_TLV320AIC32X4_SPI=y
++CONFIG_SND_SOC_TLV320AIC3X_I2C=y
++CONFIG_SND_SIMPLE_CARD=y
++CONFIG_USB=y
++CONFIG_USB_ANNOUNCE_NEW_DEVICES=y
++CONFIG_USB_MUSB_HDRC=y
++CONFIG_USB_MUSB_DUAL_ROLE=y
++CONFIG_USB_MUSB_MEDIATEK=y
++CONFIG_MUSB_PIO_ONLY=y
++CONFIG_USB_SERIAL=y
++CONFIG_USB_SERIAL_OPTION=y
++CONFIG_NOP_USB_XCEIV=y
++CONFIG_USB_GADGET=y
++CONFIG_USB_CONFIGFS=y
++CONFIG_USB_CONFIGFS_RNDIS=y
++CONFIG_USB_CONFIGFS_F_FS=y
++CONFIG_MMC=y
++CONFIG_MMC_MTK=y
++CONFIG_NEW_LEDS=y
++CONFIG_LEDS_CLASS=y
++CONFIG_LEDS_CLASS_MULTICOLOR=y
++CONFIG_LEDS_MT6323=y
++CONFIG_LEDS_LP55XX_COMMON=y
++CONFIG_LEDS_LP5523=y
++CONFIG_LEDS_IS31FL32XX=y
++CONFIG_LEDS_TRIGGERS=y
++CONFIG_LEDS_TRIGGER_TIMER=y
++CONFIG_RTC_CLASS=y
++CONFIG_RTC_DRV_MT6397=y
++# CONFIG_VIRTIO_MENU is not set
++# CONFIG_VHOST_MENU is not set
++CONFIG_MTK_PMIC_WRAP=y
++CONFIG_IIO=y
++CONFIG_BMC150_ACCEL=y
++CONFIG_IIO_ST_LSM6DSX=y
++CONFIG_ALS_TSL2583=y
++CONFIG_ALS_TSL2584_AUTOZERO=y
++CONFIG_SENSORS_TSL2540=y
++CONFIG_AMZN_AMS_ALS=y
++CONFIG_AMS_ADJUST_WITH_BASELINE=y
++CONFIG_PWM=y
++CONFIG_PWM_MEDIATEK=y
++CONFIG_NVMEM_MTK_EFUSE=y
++CONFIG_EXT4_FS=y
++# CONFIG_DNOTIFY is not set
++CONFIG_TMPFS=y
++CONFIG_TMPFS_POSIX_ACL=y
++CONFIG_PSTORE=y
++CONFIG_PSTORE_CONSOLE=y
++CONFIG_PSTORE_PMSG=y
++CONFIG_FTRACE=y
++CONFIG_FUNCTION_TRACER=y
++CONFIG_PSTORE_FTRACE=y
++CONFIG_PSTORE_RAM=y
++CONFIG_SQUASHFS=y
++CONFIG_SQUASHFS_LZ4=y
++CONFIG_PRINTK_TIME=y
++CONFIG_CONSOLE_LOGLEVEL_DEFAULT=8
++# CONFIG_SYMBOLIC_ERRNAME is not set
++# CONFIG_DEBUG_MISC is not set
++# CONFIG_SECTION_MISMATCH_WARN_ONLY is not set
++CONFIG_DEBUG_FS=y
++CONFIG_PANIC_ON_OOPS=y
++CONFIG_PANIC_TIMEOUT=1
++# CONFIG_RCU_TRACE is not set
++CONFIG_DEBUG_USER=y
++# CONFIG_RUNTIME_TESTING_MENU is not set
+diff --git a/tools/mt8163_bluetooth_contract_test.py b/tools/mt8163_bluetooth_contract_test.py
+new file mode 100644
+--- /dev/null
++++ b/tools/mt8163_bluetooth_contract_test.py
+@@ -0,0 +1,55 @@
++#!/usr/bin/env python3
++"""Source contract tests for the MT8163 Linux HCI bridge."""
++
++from pathlib import Path
++import unittest
++
++
++ROOT = Path(__file__).resolve().parents[1]
++DRIVER = ROOT / "drivers/misc/mediatek/mt8163-connectivity/conn_soc/common/linux/pub/stp_chrdev_bt.c"
++HCI_HEADER = ROOT / "include/net/bluetooth/hci.h"
++HCI_SOCK = ROOT / "net/bluetooth/hci_sock.c"
++DEFCONFIG = ROOT / "arch/arm/configs/mt8163_arm32_defconfig"
++
++
++class Mt8163BluetoothContractTests(unittest.TestCase):
++    def test_defconfig_declares_complete_bluetooth_bridge(self) -> None:
++        config = DEFCONFIG.read_text()
++        required = (
++            "CONFIG_BT=y",
++            "CONFIG_BT_BREDR=y",
++            "CONFIG_BT_LE=y",
++            "CONFIG_RFKILL=y",
++            "CONFIG_MTK_BTIF=y",
++            "CONFIG_MTK_COMBO_BT=y",
++            "CONFIG_MTK_MT8163_BLUEZ_HCI=y",
++        )
++        for symbol in required:
++            with self.subTest(symbol=symbol):
++                self.assertIn(f"{symbol}\n", config)
++
++    def test_deferred_registration_allows_only_power_on_during_setup(self) -> None:
++        driver = DRIVER.read_text()
++        header = HCI_HEADER.read_text()
++        sock = HCI_SOCK.read_text()
++        self.assertIn("HCI_QUIRK_DEFERRED_SETUP", header)
++        self.assertIn(
++            "set_bit(HCI_QUIRK_DEFERRED_SETUP, &mtk_hci.hdev->quirks);",
++            driver,
++        )
++        self.assertIn("opcode == MGMT_OP_SET_POWERED", sock)
++        self.assertNotIn("hci_dev_clear_flag(mtk_hci.hdev, HCI_SETUP);", driver)
++
++    def test_bridge_keeps_explicit_hci_lifecycle_contract(self) -> None:
++        source = DRIVER.read_text()
++        for marker in (
++            "result = mtk_wcn_stp_register_if_rx(mtk_bt_hci_receive);",
++            "result = mtk_wcn_stp_send_data(skb->data, skb->len,",
++            "result = hci_recv_frame(mtk_hci.hdev, skb);",
++        ):
++            with self.subTest(marker=marker):
++                self.assertIn(marker, source)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tools/mt8163_mute_lamp_contract_test.py b/tools/mt8163_mute_lamp_contract_test.py
+new file mode 100644
+--- /dev/null
++++ b/tools/mt8163_mute_lamp_contract_test.py
+@@ -0,0 +1,119 @@
++#!/usr/bin/env python3
++"""Source contract tests for the Radar-Puffin mute lamp control."""
++
++from pathlib import Path
++import unittest
++
++
++ROOT = Path(__file__).resolve().parents[1]
++DRIVER = ROOT / "drivers/misc/amz_privacy.c"
++KCONFIG = ROOT / "drivers/misc/Kconfig"
++DEFCONFIG = ROOT / "arch/arm/configs/mt8163_arm32_defconfig"
++DTS = ROOT / "arch/arm/boot/dts/mediatek/libreecho-radar-puffin.dts"
++
++
++def body_of(source: str, signature: str, end: str) -> str:
++    start = source.index(signature)
++    stop = source.index(end, start)
++    return source[start:stop]
++
++
++class MuteLampContractTests(unittest.TestCase):
++    def setUp(self) -> None:
++        self.driver = DRIVER.read_text()
++
++    def test_control_is_built_and_exported(self) -> None:
++        self.assertIn("CONFIG_AMZ_PRIVACY=y", DEFCONFIG.read_text())
++        # Explicit mode, not DEVICE_ATTR_RW: the mute daemon may reach this
++        # through group ownership rather than as root, and 0644 would refuse it.
++        self.assertIn(
++            "static DEVICE_ATTR(mute_lamp, 0664, mute_lamp_show, mute_lamp_store);",
++            self.driver)
++        self.assertNotIn("DEVICE_ATTR_RW(mute_lamp)", self.driver)
++        self.assertIn("&dev_attr_mute_lamp.attr,", self.driver)
++        self.assertIn("mute_lamp", KCONFIG.read_text())
++
++    def test_lamp_helper_drives_the_lines_the_latch_drives(self) -> None:
++        lamp = body_of(self.driver, "static void amz_privacy_set_mute_lamp(",
++                       "\n}\n")
++        self.assertIn("gpiod_set_raw_value_cansleep(priv->privacy_gpio, on);",
++                      lamp)
++        self.assertIn("amz_privacy_set_bright_state(priv, on);", lamp)
++        self.assertIn("priv->mute_lamp = !!on;", lamp)
++
++    def test_board_has_no_separate_lamp_line(self) -> None:
++        # The control exists because the lamp shares the privacy indication.
++        # A board that grows its own lamp line must revisit this driver.
++        node = body_of(DTS.read_text(), "amz_privacy {", "};")
++        self.assertIn("hw_latch", node)
++        self.assertNotIn("mute-gpio", node)
++
++    def test_store_refuses_to_clear_a_latched_lamp(self) -> None:
++        store = body_of(self.driver, "static ssize_t mute_lamp_store(",
++                        "\n}\n")
++        self.assertIn("if (priv->disabled) {", store)
++        # A change during the shutdown dialog is refused physically but still
++        # recorded, so exiting the dialog lights the lamp for the current state.
++        disabled = store[store.index("if (priv->disabled) {"):]
++        disabled = disabled[:disabled.index("-EBUSY")]
++        self.assertIn("priv->mute_lamp = !!on;", disabled)
++        self.assertIn("if (priv->cur_priv && !on) {", store)
++        self.assertEqual(store.count("ret = -EBUSY;"), 2)
++        # Refusing the physical clear must still record the software unmute, or
++        # the latch release would re-assert a lamp nobody asked for.
++        latched = store[store.index("if (priv->cur_priv && !on) {"):]
++        latched = latched[:latched.index("-EBUSY")]
++        self.assertIn("priv->mute_lamp = false;", latched)
++
++    def test_latch_release_does_not_glitch_the_line(self) -> None:
++        trigger = body_of(self.driver, "static int __amz_priv_trigger(",
++                          "int amz_priv_trigger(int on)")
++        # A release with a software mute set keeps the line where it is instead
++        # of driving it low and back high through sleepable calls.
++        self.assertIn("keep = (!on && priv->mute_lamp && !priv->suppress_lamp_restore);",
++                      trigger)
++        self.assertIn("if (!keep) {", trigger)
++
++    def test_latched_boards_are_refused(self) -> None:
++        # A latched board runs privacy as an assert/acknowledge/ deassert
++        # handshake this control does not perform, so it must not drive it.
++        store = body_of(self.driver, "static ssize_t mute_lamp_store(",
++                        "\n}\n")
++        self.assertIn("if (priv->hw_latch) {", store)
++        self.assertIn("ret = -EOPNOTSUPP;", store)
++        show = body_of(self.driver, "static ssize_t mute_lamp_show(",
++                       "\n}\n")
++        self.assertIn("if (priv->hw_latch)", show)
++        self.assertIn("-EOPNOTSUPP", show)
++
++    def test_shutdown_mode_suppresses_and_restores_the_lamp(self) -> None:
++        shutdown = body_of(self.driver, "static ssize_t shutdown_dialog_state_store(",
++                           "\n}\n")
++        self.assertLess(shutdown.index("priv->suppress_lamp_restore = true;"),
++                        shutdown.index("__amz_priv_trigger(priv, 0);"),
++                        "the deassertion must be able to suppress the mute request")
++        self.assertIn("priv->suppress_lamp_restore = false;", shutdown)
++        # The request survives the dialog, and cancelling puts the lamp back.
++        self.assertNotIn("priv->mute_lamp = false;", shutdown)
++        self.assertIn("if (priv->mute_lamp && !priv->cur_priv)", shutdown)
++
++    def test_privacy_trigger_still_cannot_leave_privacy(self) -> None:
++        store = body_of(self.driver, "static ssize_t privacy_trigger_store(",
++                        "\n}\n")
++        self.assertIn("if (value == 1 && !priv->cur_timer_on) {", store)
++        self.assertNotIn("__amz_priv_trigger(priv, 0);", store)
++        self.assertNotIn("amz_privacy_set_mute_lamp", store)
++
++    def test_lamp_control_does_not_enter_the_latch(self) -> None:
++        lamp = body_of(self.driver, "static void amz_privacy_set_mute_lamp(",
++                       "\n}\n")
++        store = body_of(self.driver, "static ssize_t mute_lamp_store(",
++                        "\n}\n")
++        for forbidden in ("__amz_priv_trigger", "priv->cur_priv =",
++                          "amz_privacy_call_callbacks", "cur_timer_on"):
++            with self.subTest(forbidden=forbidden):
++                self.assertNotIn(forbidden, lamp + store)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tools/mt8163_pstore_contract_test.py b/tools/mt8163_pstore_contract_test.py
+new file mode 100644
+--- /dev/null
++++ b/tools/mt8163_pstore_contract_test.py
+@@ -0,0 +1,431 @@
++#!/usr/bin/env python3
++"""Source contract for the MT8163 production pstore/ramoops boundary.
++
++Issue #6 asks for persistent panic evidence, but this repository does not yet
++contain a safe, complete integration.  The production DT already reserves
++platform-owned memory, while the product initramfs is owned by the separate
++LibreEcho-Platform repository.  Enabling only one layer here would create a
++misleading or unsafe partial implementation.
++
++This test deliberately accepts the documented blocked state on main.  If a
++future change starts the integration, it must provide all three layers at once:
++CONFIG_PSTORE + CONFIG_PSTORE_RAM, a ramoops node with an explicit reserved
++region in the production DT, and initramfs archival handling.  The DT contract
++also validates that the ramoops range is active, non-overlapping with existing
++reserved-memory children, and has at least one nonzero buffer.
++
++Run from the kernel source root:
++
++    python3 tools/mt8163_pstore_contract_test.py
++"""
++
++from pathlib import Path
++import re
++import sys
++import unittest
++
++
++ROOT = Path(__file__).resolve().parents[1]
++DEFCONFIG = ROOT / "arch/arm/configs/mt8163_arm32_defconfig"
++PRODUCTION_DTS = ROOT / "arch/arm/boot/dts/mediatek/libreecho-radar-puffin.dts"
++README = ROOT / "README.md"
++
++_NODE_LINE = re.compile(
++    r"^[ \t]*(?:(?:[A-Za-z_][A-Za-z0-9_-]*):\s*)?"
++    r"(?P<name>[A-Za-z0-9_.,+\-]+(?:@[A-Za-z0-9_x+\-]+)?)\s*\{"
++)
++
++
++def _balanced_body(source: str, opening: int) -> str:
++    """Return the text inside the brace at *opening*."""
++    if source[opening] != "{":
++        raise AssertionError("internal parser error: expected an opening brace")
++    depth = 0
++    for index in range(opening, len(source)):
++        char = source[index]
++        if char == "{":
++            depth += 1
++        elif char == "}":
++            depth -= 1
++            if depth == 0:
++                return source[opening + 1 : index]
++    raise AssertionError("unclosed DT node")
++
++
++_RESERVED_MEMORY_FRAGMENT = re.compile(
++    r"(?m)^[ \t]*(?:reserved-memory|&\{/?reserved-memory\}|&reserved-memory)\s*\{"
++)
++
++
++def _reserved_memory_bodies(dts: str) -> list[str]:
++    """Return the bodies of the declaration and all reopened fragments."""
++    bodies = []
++    for match in _RESERVED_MEMORY_FRAGMENT.finditer(dts):
++        opening = dts.rfind("{", match.start(), match.end())
++        bodies.append(_balanced_body(dts, opening))
++    return bodies
++
++
++def _reserved_memory_body(dts: str) -> str | None:
++    bodies = _reserved_memory_bodies(dts)
++    return "\n".join(bodies) if bodies else None
++
++
++def _direct_children(reserved_body: str) -> list[tuple[str, str]]:
++    """Extract direct child node names and bodies from reserved-memory."""
++    children: list[tuple[str, str]] = []
++    index = 0
++    while index < len(reserved_body):
++        line_end = reserved_body.find("\n", index)
++        if line_end == -1:
++            line_end = len(reserved_body)
++        line = reserved_body[index:line_end]
++        match = _NODE_LINE.match(line)
++        if match is not None:
++            opening = index + match.end() - 1
++            children.append((match.group("name"), _balanced_body(reserved_body, opening)))
++            node_end = opening + len(_balanced_body(reserved_body, opening)) + 2
++            index = node_end
++            continue
++        index = line_end + 1
++    return children
++
++
++def _reserved_children(dts: str) -> list[tuple[str, str]]:
++    """Merge child nodes declared across all reserved-memory fragments."""
++    fragments: dict[str, list[str]] = {}
++    for reserved_body in _reserved_memory_bodies(dts):
++        for name, body in _direct_children(reserved_body):
++            fragments.setdefault(name, []).append(body)
++    return [(name, "\n".join(bodies)) for name, bodies in fragments.items()]
++
++
++def _cells_with_width(body: str, property_name: str) -> tuple[list[int], int] | None:
++    pattern = (
++        rf"(?m)^[ \t]*{re.escape(property_name)}[ \t]*=[ \t]*"
++        r"(?:(?:/bits/[ \t]+(?P<bits>\d+))[ \t]*)?"
++        r"<(?P<cells>[^>]*)>;"
++    )
++    match = re.search(pattern, body)
++    if match is None:
++        return None
++    try:
++        cells = [int(token, 0) for token in match.group("cells").split()]
++    except ValueError as exc:
++        raise AssertionError(f"{property_name} contains a non-integer cell") from exc
++    return cells, int(match.group("bits") or 32)
++
++
++def _cells(body: str, property_name: str) -> list[int] | None:
++    parsed = _cells_with_width(body, property_name)
++    return parsed[0] if parsed is not None else None
++
++
++def _string_property(body: str, property_name: str) -> str | None:
++    match = re.search(
++        rf"(?m)^\s*{re.escape(property_name)}\s*=\s*\"([^\"]+)\"\s*;",
++        body,
++    )
++    return match.group(1) if match else None
++
++
++def _fold_cells(cells: list[int]) -> int:
++    value = 0
++    for cell in cells:
++        if not 0 <= cell <= 0xFFFFFFFF:
++            raise AssertionError("DT cell is outside the 32-bit range")
++        value = (value << 32) | cell
++    return value
++
++
++def _reg_ranges(body: str, address_cells: int, size_cells: int) -> list[tuple[int, int]]:
++    cells = _cells(body, "reg")
++    if cells is None:
++        return []
++    tuple_cells = address_cells + size_cells
++    if tuple_cells <= 0 or len(cells) % tuple_cells:
++        raise AssertionError("reg must contain complete address/size tuples")
++    ranges = []
++    for offset in range(0, len(cells), tuple_cells):
++        address = _fold_cells(cells[offset : offset + address_cells])
++        size = _fold_cells(cells[offset + address_cells : offset + tuple_cells])
++        ranges.append((address, size))
++    return ranges
++
++
++def _ramoops_children(dts: str) -> list[tuple[str, str]]:
++    return [
++        (name, body)
++        for name, body in _reserved_children(dts)
++        if _string_property(body, "compatible") == "ramoops"
++    ]
++
++
++def validate_ramoops_contract(dts: str) -> None:
++    """Validate every ramoops child without assuming an address when absent."""
++    reserved_body = _reserved_memory_body(dts)
++    ramoops_nodes = _ramoops_children(dts)
++    if not ramoops_nodes:
++        return
++    if reserved_body is None:
++        raise AssertionError("ramoops requires a reserved-memory parent")
++
++    address_cells = _cells(reserved_body, "#address-cells")
++    size_cells = _cells(reserved_body, "#size-cells")
++    if address_cells is None or size_cells is None or len(address_cells) != 1 or len(size_cells) != 1:
++        raise AssertionError("reserved-memory must declare scalar address/size cell counts")
++    address_count = address_cells[0]
++    size_count = size_cells[0]
++    if address_count <= 0 or size_count <= 0:
++        raise AssertionError("reserved-memory cell counts must be positive")
++
++    children = _reserved_children(dts)
++
++    for name, body in ramoops_nodes:
++        status = _string_property(body, "status")
++        if status is not None and status not in {"okay", "ok"}:
++            raise AssertionError(f"ramoops node {name} must be enabled, got status={status!r}")
++
++        ramoops_ranges = _reg_ranges(body, address_count, size_count)
++        if not ramoops_ranges:
++            raise AssertionError(f"ramoops node {name} needs an explicit nonempty reg")
++        if len(ramoops_ranges) != 1:
++            raise AssertionError(f"ramoops node {name} needs exactly one reg tuple")
++        address, reserved_size = ramoops_ranges[0]
++        if reserved_size == 0:
++            raise AssertionError(f"ramoops node {name} needs a nonzero reg size")
++        end = address + reserved_size
++        for other_name, other_body in children:
++            if other_name == name:
++                continue
++            for other_address, other_size in _reg_ranges(
++                other_body, address_count, size_count
++            ):
++                if other_size:
++                    other_end = other_address + other_size
++                    if address < other_end and other_address < end:
++                        raise AssertionError(
++                            f"ramoops range {address:#x}-{end:#x} overlaps "
++                            f"reserved-memory child {other_name}"
++                        )
++
++        buffer_sizes = []
++        for property_name in ("record-size", "console-size", "ftrace-size", "pmsg-size"):
++            parsed = _cells_with_width(body, property_name)
++            if parsed is not None:
++                values, bits = parsed
++                if bits != 32:
++                    raise AssertionError(
++                        f"ramoops {property_name} must use 32-bit cells"
++                    )
++                if len(values) != 1 or not 0 <= values[0] <= 0xFFFFFFFF:
++                    raise AssertionError(
++                        f"ramoops {property_name} must contain one u32 cell"
++                    )
++                buffer_sizes.append((property_name, values[0]))
++        if not buffer_sizes or not any(size > 0 for _, size in buffer_sizes):
++            raise AssertionError(f"ramoops node {name} needs a nonzero buffer size")
++        if sum(size for _, size in buffer_sizes) > reserved_size:
++            raise AssertionError(
++                f"ramoops buffers exceed the reserved region for node {name}"
++            )
++
++
++class Mt8163PstoreContractTests(unittest.TestCase):
++    def setUp(self) -> None:
++        self.config = DEFCONFIG.read_text(encoding="utf-8")
++        self.dts = PRODUCTION_DTS.read_text(encoding="utf-8")
++        self.readme = README.read_text(encoding="utf-8") if README.exists() else None
++
++    @staticmethod
++    def _with_ramoops(dts: str, node: str) -> str:
++        marker = "\t\tconsys-reserve-memory {"
++        if marker not in dts:
++            raise AssertionError("test fixture lost the reserved-memory insertion point")
++        return dts.replace(marker, node + "\n\n" + marker, 1)
++
++    @staticmethod
++    def _with_ramoops_fragment(dts: str, node: str) -> str:
++        return dts + "\n&{/reserved-memory} {\n" + node + "\n};\n"
++
++    def test_pstore_config_layers_are_consistent(self) -> None:
++        enabled = {
++            symbol: bool(re.search(rf"^{symbol}=[ym]$", self.config, re.MULTILINE))
++            for symbol in ("CONFIG_PSTORE", "CONFIG_PSTORE_RAM")
++        }
++        if any(enabled.values()):
++            self.assertEqual(
++                enabled,
++                {"CONFIG_PSTORE": True, "CONFIG_PSTORE_RAM": True},
++                "pstore config must enable both symbols together",
++            )
++
++    def test_production_dt_has_no_unowned_ramoops_region(self) -> None:
++        self.assertIn("reserved-memory {", self.dts)
++        dt_enabled = bool(_ramoops_children(self.dts))
++        validate_ramoops_contract(self.dts)
++        if not dt_enabled:
++            self.assertIn('compatible = "mediatek,ram_console";', self.dts)
++            self.assertNotIn("pstore", self.dts.lower())
++
++    def test_ramoops_rejects_overlap_with_existing_reserved_child(self) -> None:
++        dts = self._with_ramoops(
++            self.dts,
++            """\t\tramoops@43000000 {
++\t\t\tcompatible = \"ramoops\";
++\t\t\treg = <0x00 0x43000000 0x00 0x200000>;
++\t\t\trecord-size = <0x10000>;
++\t\t};""",
++        )
++        with self.assertRaisesRegex(AssertionError, "overlaps"):
++            validate_ramoops_contract(dts)
++
++    def test_ramoops_reads_reopened_reserved_memory_fragment(self) -> None:
++        existing_names = {name for name, _ in _ramoops_children(self.dts)}
++        dts = self._with_ramoops_fragment(
++            self.dts,
++            """\t ramoops@4f000000 {
++\t\t\tcompatible = \"ramoops\";
++\t\t\treg = <0x00 0x4f000000 0x00 0x200000>;
++\t\t\trecord-size = <0x10000>;
++\t\t};""",
++        )
++        discovered_names = {name for name, _ in _ramoops_children(dts)}
++        self.assertEqual(discovered_names - existing_names, {"ramoops@4f000000"})
++        validate_ramoops_contract(dts)
++
++    def test_ramoops_rejects_disabled_node(self) -> None:
++        dts = self._with_ramoops(
++            self.dts,
++            """\t\tramoops@45000000 {
++\t\t\tcompatible = \"ramoops\";
++\t\t\tstatus = \"disabled\";
++\t\t\treg = <0x00 0x45000000 0x00 0x200000>;
++\t\t\trecord-size = <0x10000>;
++\t\t};""",
++        )
++        with self.assertRaisesRegex(AssertionError, "enabled"):
++            validate_ramoops_contract(dts)
++
++    def test_ramoops_rejects_all_zero_buffers(self) -> None:
++        dts = self._with_ramoops(
++            self.dts,
++            """\t\tramoops@45000000 {
++\t\t\tcompatible = \"ramoops\";
++\t\t\treg = <0x00 0x45000000 0x00 0x200000>;
++\t\t\trecord-size = <0>;
++\t\t\tconsole-size = <0>;
++\t\t};""",
++        )
++        with self.assertRaisesRegex(AssertionError, "nonzero buffer"):
++            validate_ramoops_contract(dts)
++
++    def test_valid_ramoops_range_and_single_nonzero_buffer_are_accepted(self) -> None:
++        dts = self._with_ramoops(
++            self.dts,
++            """\t\tramoops@45000000 {
++\t\t\tcompatible = \"ramoops\";
++\t\t\treg = <0x00 0x45000000 0x00 0x200000>;
++\t\t\trecord-size = <0x10000>;
++\t\t};""",
++        )
++        validate_ramoops_contract(dts)
++
++    def test_ramoops_rejects_mixed_case_status(self) -> None:
++        dts = self._with_ramoops(
++            self.dts,
++            """\t\tramoops@45000000 {
++\t\t\tcompatible = \"ramoops\";
++\t\t\tstatus = \"OKAY\";
++\t\t\treg = <0x00 0x45000000 0x00 0x200000>;
++\t\t\trecord-size = <0x10000>;
++\t\t};""",
++        )
++        with self.assertRaisesRegex(AssertionError, "enabled"):
++            validate_ramoops_contract(dts)
++
++    def test_ramoops_rejects_multicell_buffer_property(self) -> None:
++        dts = self._with_ramoops(
++            self.dts,
++            """\t\tramoops@45000000 {
++\t\t\tcompatible = \"ramoops\";
++\t\t\treg = <0x00 0x45000000 0x00 0x200000>;
++\t\t\trecord-size = <0 0x10000>;
++\t\t};""",
++        )
++        with self.assertRaisesRegex(AssertionError, "one u32"):
++            validate_ramoops_contract(dts)
++
++    def test_ramoops_rejects_non_32_bit_buffer_encoding(self) -> None:
++        dts = self._with_ramoops(
++            self.dts,
++            """\t\tramoops@45000000 {
++\t\t\tcompatible = \"ramoops\";
++\t\t\treg = <0x00 0x45000000 0x00 0x200000>;
++\t\t\trecord-size = /bits/ 64 <0x10000>;
++\t\t};""",
++        )
++        with self.assertRaisesRegex(AssertionError, "32-bit"):
++            validate_ramoops_contract(dts)
++
++    def test_ramoops_rejects_buffers_larger_than_reserved_region(self) -> None:
++        dts = self._with_ramoops(
++            self.dts,
++            """\t\tramoops@45000000 {
++\t\t\tcompatible = \"ramoops\";
++\t\t\treg = <0x00 0x45000000 0x00 0x200000>;
++\t\t\trecord-size = <0x10000>;
++\t\t\tconsole-size = <0x300000>;
++\t\t};""",
++        )
++        with self.assertRaisesRegex(AssertionError, "exceed"):
++            validate_ramoops_contract(dts)
++
++    def test_ramoops_rejects_multiple_reg_tuples(self) -> None:
++        dts = self._with_ramoops(
++            self.dts,
++            """\t\tramoops@45000000 {
++\t\t\tcompatible = \"ramoops\";
++\t\t\treg = <0x00 0x45000000 0x00 0x10000
++\t\t\t       0x00 0x46000000 0x00 0x200000>;
++\t\t\trecord-size = <0x10000>;
++\t\t};""",
++        )
++        with self.assertRaisesRegex(AssertionError, "exactly one reg tuple"):
++            validate_ramoops_contract(dts)
++
++    def test_kernel_tree_does_not_claim_product_initramfs_archival(self) -> None:
++        if self.readme is None:
++            self.skipTest("README.md not present in standalone kernel tree")
++        self.assertIn(
++            "owns ARM32 product tooling, initramfs, feature packaging",
++            self.readme,
++        )
++        self.assertIn(
++            "production initramfs and its `/data` archival/rotation policy are owned",
++            self.readme,
++        )
++
++    def test_any_future_integration_must_supply_all_layers(self) -> None:
++        config_enabled = all(
++            re.search(rf"^CONFIG_{name}=[ym]$", self.config, re.MULTILINE)
++            for name in ("PSTORE", "PSTORE_RAM")
++        )
++        dt_enabled = bool(_ramoops_children(self.dts))
++        complete = config_enabled and dt_enabled
++        absent = not config_enabled and not dt_enabled
++        self.assertTrue(
++            complete or absent,
++            "pstore integration must land as one complete, reviewed contract",
++        )
++
++
++if __name__ == "__main__":
++    result = unittest.main(exit=False)
++    if result.result.wasSuccessful():
++        print(
++            "MT8163 pstore source contract: PASS "
++            "(integration remains blocked pending a firmware-owned region "
++            "and product initramfs change)"
++        )
++    sys.exit(not result.result.wasSuccessful())
+diff --git a/tools/mt8163_pstore_ramoops_contract_test.py b/tools/mt8163_pstore_ramoops_contract_test.py
+new file mode 100644
+--- /dev/null
++++ b/tools/mt8163_pstore_ramoops_contract_test.py
+@@ -0,0 +1,79 @@
++#!/usr/bin/env python3
++"""Source contract for the MT8163 pstore/ramoops crash-log path.
++
++This check keeps the reserved-memory binding, ramoops layout, Kconfig closure,
++and CI registration together.  It intentionally does not claim that the
++layout has been validated on hardware.
++"""
++
++import re
++import unittest
++from pathlib import Path
++
++
++ROOT = Path(__file__).resolve().parents[1]
++DTS = ROOT / "arch/arm/boot/dts/mediatek/libreecho-radar-puffin.dts"
++DEFCONFIG = ROOT / "arch/arm/configs/mt8163_arm32_defconfig"
++WORKFLOW = ROOT / ".github/workflows/checks.yml"
++
++
++class Mt8163PstoreRamoopsContractTests(unittest.TestCase):
++    def setUp(self) -> None:
++        self.dts = DTS.read_text(encoding="utf-8")
++        self.defconfig = DEFCONFIG.read_text(encoding="utf-8")
++        self.workflow = WORKFLOW.read_text(encoding="utf-8") if WORKFLOW.exists() else None
++
++    def test_dts_binds_the_full_reserved_region_to_ramoops(self) -> None:
++        node = re.search(
++            r"ramoops@44400000\s*\{(?P<body>.*?)\n\s*\};",
++            self.dts,
++            re.DOTALL,
++        )
++        if node is None:
++            self.fail("ramoops@44400000 node is missing")
++        body = node.group("body")
++        self.assertIn('compatible = "ramoops";', body)
++        self.assertIn("reg = <0x00 0x44400000 0x00 0x200000>;", body)
++
++        zones = {
++            name: int(value, 16)
++            for name, value in re.findall(
++                r"\b(console-size|pmsg-size|record-size|ftrace-size)\s*=\s*<"
++                r"(0x[0-9a-f]+)>;",
++                body,
++            )
++        }
++        self.assertEqual(
++            zones,
++            {
++                "console-size": 0x80000,
++                "pmsg-size": 0x40000,
++                "record-size": 0x40000,
++                "ftrace-size": 0x20000,
++            },
++        )
++        self.assertLessEqual(sum(zones.values()) + 0x10, 0x200000)
++
++    def test_defconfig_enables_complete_pstore_ftrace_closure(self) -> None:
++        required = (
++            "CONFIG_DEBUG_FS=y",
++            "CONFIG_FTRACE=y",
++            "CONFIG_FUNCTION_TRACER=y",
++            "CONFIG_PSTORE=y",
++            "CONFIG_PSTORE_CONSOLE=y",
++            "CONFIG_PSTORE_PMSG=y",
++            "CONFIG_PSTORE_FTRACE=y",
++            "CONFIG_PSTORE_RAM=y",
++        )
++        for symbol in required:
++            with self.subTest(symbol=symbol):
++                self.assertIn(f"{symbol}\n", self.defconfig)
++
++    def test_contract_is_registered_in_the_pull_request_build(self) -> None:
++        command = "python3 tools/mt8163_pstore_ramoops_contract_test.py"
++        self.assertEqual(self.workflow.count(command), 1)
++        self.assertIn("name: ARM32 kernel build and regression checks", self.workflow)
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

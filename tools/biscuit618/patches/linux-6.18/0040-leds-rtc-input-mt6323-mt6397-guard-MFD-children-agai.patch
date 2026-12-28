@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: weddle <6379585+weddle@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 14:37:11 +0000
+Subject: [PATCH 40/40] leds, rtc, input: mt6323/mt6397: guard MFD children
+ against NULL of_node and match_data
+---
+diff --git a/drivers/input/keyboard/mtk-pmic-keys.c b/drivers/input/keyboard/mtk-pmic-keys.c
+--- a/drivers/input/keyboard/mtk-pmic-keys.c
++++ b/drivers/input/keyboard/mtk-pmic-keys.c
+@@ -336,6 +336,9 @@ static int mtk_pmic_keys_probe(struct platform_device *pdev)
+ 	const struct of_device_id *of_id =
+ 		of_match_device(of_mtk_pmic_keys_match_tbl, &pdev->dev);
+ 
++	if (!node || !of_id || !of_id->data)
++		return -ENODEV;
++
+ 	keys = devm_kzalloc(&pdev->dev, sizeof(*keys), GFP_KERNEL);
+ 	if (!keys)
+ 		return -ENOMEM;
+diff --git a/drivers/leds/leds-mt6323.c b/drivers/leds/leds-mt6323.c
+--- a/drivers/leds/leds-mt6323.c
++++ b/drivers/leds/leds-mt6323.c
+@@ -537,6 +537,9 @@ static int mt6323_led_probe(struct platform_device *pdev)
+ 	u32 reg;
+ 	u8 max_leds;
+ 
++	if (!np)
++		return -ENODEV;
++
+ 	leds = devm_kzalloc(dev, sizeof(*leds), GFP_KERNEL);
+ 	if (!leds)
+ 		return -ENOMEM;
+@@ -544,6 +547,8 @@ static int mt6323_led_probe(struct platform_device *pdev)
+ 	platform_set_drvdata(pdev, leds);
+ 	leds->dev = dev;
+ 	leds->pdata = device_get_match_data(dev);
++	if (!leds->pdata)
++		return -ENODEV;
+ 	regs = leds->pdata->regs;
+ 	spec = leds->pdata->spec;
+ 	max_leds = spec->max_leds + spec->max_wleds;
+diff --git a/drivers/rtc/rtc-mt6397.c b/drivers/rtc/rtc-mt6397.c
+--- a/drivers/rtc/rtc-mt6397.c
++++ b/drivers/rtc/rtc-mt6397.c
+@@ -261,6 +261,8 @@ static int mtk_rtc_probe(struct platform_device *pdev)
+ 	rtc->addr_base = res->start;
+ 
+ 	rtc->data = of_device_get_match_data(&pdev->dev);
++	if (!rtc->data)
++		return -ENODEV;
+ 
+ 	rtc->irq = platform_get_irq(pdev, 0);
+ 	if (rtc->irq < 0)
+diff --git a/libreecho/run_contract_tests.py b/libreecho/run_contract_tests.py
+--- a/libreecho/run_contract_tests.py
++++ b/libreecho/run_contract_tests.py
+@@ -35,6 +35,7 @@ TESTS = (
+     "tools/mt8163_bluetooth_contract_test.py",
+     "tools/mt8163_wext_cfg80211_contract_test.py",
+     "tools/mt8163_consys_host_contract_test.py",
++    "tools/mt8163_pmic_mfd_null_match_contract_test.py",
+ )
+ 
+ 
+diff --git a/tools/mt8163_pmic_mfd_null_match_contract_test.py b/tools/mt8163_pmic_mfd_null_match_contract_test.py
+new file mode 100644
+--- /dev/null
++++ b/tools/mt8163_pmic_mfd_null_match_contract_test.py
+@@ -0,0 +1,59 @@
++#!/usr/bin/env python3
++"""Contract test guarding MT6323/MT6397 MFD child drivers against NULL of_node / match_data.
++
++mt6397-core unconditionally registers all 5 mt6323_devs[] MFD cells (rtc,
++regulator, led, keys, pwrc). On boards like Echo Dot 2nd Gen (biscuit) that omit
++unused PMIC child DT subnodes (e.g. mediatek,mt6323-led and mediatek,mt6323-pwrc),
++platform_match() can fall back to matching platform_driver.driver.name with
++dev->of_node == NULL and device_get_match_data(dev) == NULL. Every MT6323/MT6397
++MFD child driver that consumes match data must return -ENODEV instead of
++dereferencing NULL.
++"""
++
++from pathlib import Path
++import unittest
++
++
++ROOT = Path(__file__).resolve().parent.parent
++
++
++class Mt6323MfdChildNullMatchContractTests(unittest.TestCase):
++    def test_leds_mt6323_guards_null_of_node_and_pdata(self) -> None:
++        src = (ROOT / "drivers/leds/leds-mt6323.c").read_text(encoding="utf-8")
++        probe_start = src.index("static int mt6323_led_probe(")
++        probe_end = src.index("static void mt6323_led_remove(", probe_start)
++        body = src[probe_start:probe_end]
++
++        self.assertIn("if (!np)\n\t\treturn -ENODEV;", body)
++        match_pos = body.index("leds->pdata = device_get_match_data(dev);")
++        deref_pos = body.index("leds->pdata->regs", match_pos)
++        guard_pos = body.index("if (!leds->pdata)\n\t\treturn -ENODEV;", match_pos)
++        self.assertLess(guard_pos, deref_pos)
++
++    def test_rtc_mt6397_guards_null_match_data(self) -> None:
++        src = (ROOT / "drivers/rtc/rtc-mt6397.c").read_text(encoding="utf-8")
++        probe_start = src.index("static int mtk_rtc_probe(")
++        body = src[probe_start:]
++        self.assertIn("rtc->data = of_device_get_match_data(&pdev->dev);", body)
++        self.assertIn("if (!rtc->data)\n\t\treturn -ENODEV;", body)
++
++    def test_mtk_pmic_keys_guards_null_of_id(self) -> None:
++        src = (ROOT / "drivers/input/keyboard/mtk-pmic-keys.c").read_text(encoding="utf-8")
++        probe_start = src.index("static int mtk_pmic_keys_probe(")
++        body = src[probe_start:]
++        guard_pos = body.index("if (!node || !of_id || !of_id->data)\n\t\treturn -ENODEV;")
++        deref_pos = body.index("mtk_pmic_regs = of_id->data;")
++        self.assertLess(guard_pos, deref_pos)
++
++    def test_mt6323_poweroff_does_not_deref_match_data_or_of_node(self) -> None:
++        src = (ROOT / "drivers/power/reset/mt6323-poweroff.c").read_text(encoding="utf-8")
++        probe_start = src.index("static int mt6323_pwrc_probe(")
++        probe_end = src.index("static const struct of_device_id", probe_start)
++        body = src[probe_start:probe_end]
++        self.assertNotIn("device_get_match_data", body)
++        self.assertNotIn("of_device_get_match_data", body)
++        self.assertNotIn("of_node", body)
++
++
++if __name__ == "__main__":
++    unittest.main()

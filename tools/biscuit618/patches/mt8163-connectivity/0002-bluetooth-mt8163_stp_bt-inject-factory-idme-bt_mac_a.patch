@@ -1,0 +1,171 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: weddle <6379585+weddle@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 01:27:57 +0000
+Subject: [PATCH 2/5] bluetooth: mt8163_stp_bt: inject factory
+ /idme/bt_mac_addr via 0xFC1A and silence HCI printk
+
+- Read factory Bluetooth MAC from /proc/device-tree/idme/bt_mac_addr during deferred HCI setup (HCI_QUIRK_DEFERRED_SETUP) and program MT6625L controller BD_ADDR via vendor HCI opcode 0xFC1A.
+- Demote per-packet ECHO_BT_HCI_TX/RX and BTIF UART printk logging to debug level to prevent hard-IRQ latency stalls during concurrent audio + Bluetooth streaming.
+---
+diff --git a/conn_soc/common/linux/pri/stp_btif.c b/conn_soc/common/linux/pri/stp_btif.c
+--- a/conn_soc/common/linux/pri/stp_btif.c
++++ b/conn_soc/common/linux/pri/stp_btif.c
+@@ -164,7 +164,7 @@ INT32 mtk_wcn_consys_stp_btif_tx(const UINT8 *pBuf, const UINT32 len, UINT32 *wr
+ 	wr_count = mtk_wcn_btif_write(stpBtifId, pBuf, len);
+ 
+ 	if (wr_count < 0 || wr_count == 0)
+-		pr_err("ECHO_BTIF_TX: write=%d len=%u\n", wr_count, len);
++		pr_err_ratelimited("ECHO_BTIF_TX: write=%d len=%u\n", wr_count, len);
+ 
+ 	if (wr_count < 0) {
+ 		WMT_ERR_FUNC("mtk_wcn_btif_write err(%d)\n", wr_count);
+@@ -182,8 +182,8 @@ INT32 mtk_wcn_consys_stp_btif_tx(const UINT8 *pBuf, const UINT32 len, UINT32 *wr
+ 		osal_sleep_ms(STP_BTIF_TX_RTY_DLY);
+ 		written = mtk_wcn_btif_write(stpBtifId, pBuf + wr_count, len - wr_count);
+ 		if (written <= 0)
+-			pr_err("ECHO_BTIF_TX: retry offset=%d requested=%u ret=%d\n",
+-			       wr_count, len - wr_count, written);
++			pr_err_ratelimited("ECHO_BTIF_TX: retry offset=%d requested=%u ret=%d\n",
++					   wr_count, len - wr_count, written);
+ 		if (written < 0) {
+ 			WMT_ERR_FUNC("mtk_wcn_btif_write err(%d)when do recovered\n", written);
+ 			break;
+diff --git a/conn_soc/common/linux/pub/stp_chrdev_bt.c b/conn_soc/common/linux/pub/stp_chrdev_bt.c
+--- a/conn_soc/common/linux/pub/stp_chrdev_bt.c
++++ b/conn_soc/common/linux/pub/stp_chrdev_bt.c
+@@ -35,6 +35,7 @@
+ #include <linux/uio.h>
+ 
+ #ifdef CONFIG_MTK_MT8163_BLUEZ_HCI
++#include <linux/of.h>
+ #include <net/bluetooth/bluetooth.h>
+ #include <net/bluetooth/hci_core.h>
+ #endif
+@@ -190,10 +191,10 @@ static void mtk_bt_hci_work(struct work_struct *work)
+ 
+ 		skb_push(skb, 1);
+ 		skb->data[0] = pkt_type;
+-		pr_info("ECHO_BT_HCI_TX: type=0x%02x len=%u\n", pkt_type, skb->len);
++		pr_debug("ECHO_BT_HCI_TX: type=0x%02x len=%u\n", pkt_type, skb->len);
+ 		result = mtk_wcn_stp_send_data(skb->data, skb->len,
+ 					       BT_TASK_INDX);
+-		pr_info("ECHO_BT_HCI_TX: result=%d\n", result);
++		pr_debug("ECHO_BT_HCI_TX: result=%d\n", result);
+ 		if (result <= 0) {
+ 			hci->hdev->stat.err_tx++;
+ 			skb_pull(skb, 1);
+@@ -243,7 +244,7 @@ static void mtk_bt_hci_receive(const UINT8 *data, INT32 size)
+ 
+ 	if (!mtk_hci.hdev || size <= 0)
+ 		return;
+-	pr_info("ECHO_BT_HCI_RX: size=%d type=0x%02x\n", size, data[0]);
++	pr_debug("ECHO_BT_HCI_RX: size=%d type=0x%02x\n", size, data[0]);
+ 
+ 	/* The STP transport delivers a complete HCI frame whose first byte is
+ 	 * the packet type (command/ACL/SCO/event).  Modern kernels removed
+@@ -266,8 +267,91 @@ static void mtk_bt_hci_receive(const UINT8 *data, INT32 size)
+ 	mtk_hci.hdev->stat.byte_rx += size;
+ }
+ 
++static int mtk_bt_read_idme_bdaddr(bdaddr_t *ba)
++{
++	struct device_node *np;
++	const char *mac_str;
++	int len = 0;
++	u8 bytes[6];
++	int idx = 0;
++	int i;
++
++	np = of_find_node_by_path("/idme/bt_mac_addr");
++	if (!np)
++		return -ENOENT;
++
++	mac_str = of_get_property(np, "value", &len);
++	if (!mac_str || len < 12) {
++		of_node_put(np);
++		return -EINVAL;
++	}
++
++	for (i = 0; i < len && idx < 6; ) {
++		int hi, lo;
++
++		if (mac_str[i] == ':' || mac_str[i] == '-') {
++			i++;
++			continue;
++		}
++		if (i + 1 >= len)
++			break;
++		hi = hex_to_bin(mac_str[i]);
++		lo = hex_to_bin(mac_str[i + 1]);
++		if (hi < 0 || lo < 0)
++			break;
++		bytes[idx++] = (u8)((hi << 4) | lo);
++		i += 2;
++	}
++	of_node_put(np);
++
++	if (idx != 6)
++		return -EINVAL;
++
++	if (!(bytes[0] | bytes[1] | bytes[2] | bytes[3] | bytes[4] | bytes[5]))
++		return -EINVAL;
++
++	for (i = 0; i < 6; i++)
++		ba->b[i] = bytes[5 - i];
++
++	return 0;
++}
++
++static int mtk_bt_hci_set_bdaddr(struct hci_dev *hdev, const bdaddr_t *bdaddr)
++{
++	struct sk_buff *skb;
++	long ret;
++
++	skb = __hci_cmd_sync(hdev, 0xfc1a, sizeof(*bdaddr), bdaddr,
++			     HCI_INIT_TIMEOUT);
++	if (IS_ERR(skb)) {
++		ret = PTR_ERR(skb);
++		BT_ERR_FUNC("mtk_bt_hci_set_bdaddr failed (%ld)\n", ret);
++		return ret;
++	}
++	kfree_skb(skb);
++	return 0;
++}
++
++static int mtk_bt_hci_post_init(struct hci_dev *hdev)
++{
++	int ret;
++
++	if (!bacmp(&hdev->public_addr, BDADDR_ANY))
++		return 0;
++
++	if (!bacmp(&hdev->bdaddr, &hdev->public_addr))
++		return 0;
++
++	ret = mtk_bt_hci_set_bdaddr(hdev, &hdev->public_addr);
++	if (!ret)
++		bacpy(&hdev->bdaddr, &hdev->public_addr);
++
++	return ret;
++}
++
+ static int mtk_bt_hci_init(void)
+ {
++	bdaddr_t idme_ba;
+ 	int result;
+ 
+ 	mtk_hci.hdev = hci_alloc_dev();
+@@ -281,6 +365,13 @@ static int mtk_bt_hci_init(void)
+ 	 * a non-success status for Read Local Extended Features.  Those optional
+ 	 * pages are not needed for the BR/EDR transport used by this board. */
+ 	set_bit(HCI_QUIRK_BROKEN_LOCAL_EXT_FEATURES_PAGE_2, &mtk_hci.hdev->quirks);
++	mtk_hci.hdev->set_bdaddr = mtk_bt_hci_set_bdaddr;
++	mtk_hci.hdev->post_init = mtk_bt_hci_post_init;
++	if (mtk_bt_read_idme_bdaddr(&idme_ba) == 0) {
++		bacpy(&mtk_hci.hdev->public_addr, &idme_ba);
++		set_bit(HCI_QUIRK_INVALID_BDADDR, &mtk_hci.hdev->quirks);
++		BT_INFO_FUNC("configured factory /idme/bt_mac_addr %pMR\n", &idme_ba);
++	}
+ 	mtk_hci.hdev->open = mtk_bt_hci_open;
+ 	mtk_hci.hdev->close = mtk_bt_hci_close;
+ 	mtk_hci.hdev->send = mtk_bt_hci_send;

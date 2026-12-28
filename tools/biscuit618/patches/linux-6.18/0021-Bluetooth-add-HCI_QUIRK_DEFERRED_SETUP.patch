@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: aslater3 <34077387+aslater3@users.noreply.github.com>
+Date: Tue, 20 Oct 2026 14:09:35 +0000
+Subject: [PATCH 21/40] Bluetooth: add HCI_QUIRK_DEFERRED_SETUP
+
+Let a transport defer HCI setup until userspace has prepared it, while
+still accepting MGMT SET_POWERED.  Used by the MT8163 STP Bluetooth bridge.
+
+Imported from LibreEcho-Linux-6.1 ac890a53b229.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/include/net/bluetooth/hci.h b/include/net/bluetooth/hci.h
+--- a/include/net/bluetooth/hci.h
++++ b/include/net/bluetooth/hci.h
+@@ -378,6 +378,16 @@ enum {
+ 	 */
+ 	HCI_QUIRK_BROKEN_READ_PAGE_SCAN_TYPE,
+ 
++	/*
++	 * When this quirk is set, setup work is intentionally deferred until
++	 * userspace has completed transport-specific preparation.  The
++	 * management layer may submit SET_POWERED while HCI_SETUP remains set;
++	 * the normal HCI setup sequence then clears HCI_SETUP on success.
++	 *
++	 * This quirk must be set before hci_register_dev is called.
++	 */
++	HCI_QUIRK_DEFERRED_SETUP,
++
+ 	__HCI_NUM_QUIRKS,
+ };
+ 
+diff --git a/net/bluetooth/hci_sock.c b/net/bluetooth/hci_sock.c
+--- a/net/bluetooth/hci_sock.c
++++ b/net/bluetooth/hci_sock.c
+@@ -1693,7 +1693,9 @@ static int hci_mgmt_cmd(struct hci_mgmt_chan *chan, struct sock *sk,
+ 			goto done;
+ 		}
+ 
+-		if (hci_dev_test_flag(hdev, HCI_SETUP) ||
++		if ((hci_dev_test_flag(hdev, HCI_SETUP) &&
++		     !(opcode == MGMT_OP_SET_POWERED &&
++		       hci_test_quirk(hdev, HCI_QUIRK_DEFERRED_SETUP))) ||
+ 		    hci_dev_test_flag(hdev, HCI_CONFIG) ||
+ 		    hci_dev_test_flag(hdev, HCI_USER_CHANNEL)) {
+ 			err = mgmt_cmd_status(sk, index, opcode,

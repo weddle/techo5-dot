@@ -1,0 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: aslater3 <34077387+aslater3@users.noreply.github.com>
+Date: Tue, 20 Oct 2026 14:09:25 +0000
+Subject: [PATCH 06/40] cpufreq: dt-platdev: enable cpufreq-dt on MT8163
+
+Allow the generic cpufreq-dt driver to bind on mediatek,mt8163.
+
+Imported from LibreEcho-Linux-6.1 ac890a53b229.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/drivers/cpufreq/cpufreq-dt-platdev.c b/drivers/cpufreq/cpufreq-dt-platdev.c
+--- a/drivers/cpufreq/cpufreq-dt-platdev.c
++++ b/drivers/cpufreq/cpufreq-dt-platdev.c
+@@ -42,6 +42,8 @@ static const struct of_device_id allowlist[] __initconst = {
+ 	{ .compatible = "marvell,pxa250", },
+ 	{ .compatible = "marvell,pxa270", },
+ 
++	{ .compatible = "mediatek,mt8163", },
++
+ 	{ .compatible = "samsung,exynos3250", },
+ 	{ .compatible = "samsung,exynos4210", },
+ 	{ .compatible = "samsung,exynos5250", },

@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: weddle <6379585+weddle@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 01:27:52 +0000
+Subject: [PATCH 33/40] clk: mediatek: mt8163: fix unprepared PLL PCW latch,
+ APLL tuners, and mux lock
+
+- Latch CON1/PCW_CHG cleanly when reprogramming unprepared MT8163 PLLs in clk-pll.c.
+- Enable AP_PLL_CON5 APLL1/APLL2 tuner bits and serialize topckgen mux switches under mt8163_clk_lock so concurrent schedutil CPU DVFS transitions cannot race audio clock gating.
+---
+diff --git a/drivers/clk/mediatek/clk-mt8163.c b/drivers/clk/mediatek/clk-mt8163.c
+--- a/drivers/clk/mediatek/clk-mt8163.c
++++ b/drivers/clk/mediatek/clk-mt8163.c
+@@ -951,6 +951,29 @@ static const struct mtk_clk_usb apmixed_usb[] = {
+ 			_pd_reg, _pd_shift, _tuner_reg, _pcw_reg, _pcw_shift, \
+ 			NULL)
+ 
++#define PLL_TUNER(_id, _name, _reg, _pwr_reg, _en_mask, _flags,		\
++			_pcwbits, _pd_reg, _pd_shift, _tuner_reg,	\
++			_tuner_en_reg, _tuner_en_bit, _pcw_reg,		\
++			_pcw_shift) {					\
++		.id = _id,						\
++		.name = _name,						\
++		.reg = _reg,						\
++		.pwr_reg = _pwr_reg,					\
++		.en_mask = _en_mask,					\
++		.flags = _flags,					\
++		.rst_bar_mask = CON0_MT8163_RST_BAR,			\
++		.fmax = MT8163_PLL_FMAX,				\
++		.pcwbits = _pcwbits,					\
++		.pd_reg = _pd_reg,					\
++		.pd_shift = _pd_shift,					\
++		.tuner_reg = _tuner_reg,				\
++		.tuner_en_reg = _tuner_en_reg,				\
++		.tuner_en_bit = _tuner_en_bit,				\
++		.pcw_reg = _pcw_reg,					\
++		.pcw_shift = _pcw_shift,				\
++		.div_table = NULL,					\
++	}
++
+ static const struct mtk_pll_div_table mmpll_div_table[] = {
+ 	{ .div = 0, .freq = MT8163_PLL_FMAX },
+ 	{ .div = 1, .freq = 1000000000 },
+@@ -989,8 +1012,8 @@ static const struct mtk_pll_data plls[] = {
+ 	PLL(CLK_APMIXED_VENCPLL, "vencpll", 0x260, 0x26c, 0x1, 0, 21, 0x260, 4, 0x0, 0x264, 0),
+ 	PLL(CLK_APMIXED_TVDPLL, "tvdpll", 0x270, 0x27c, 0x1, 0, 21, 0x270, 4, 0x0, 0x274, 0),
+ 	PLL(CLK_APMIXED_MPLL, "mpll", 0x280, 0x28c, 0x1, 0, 21, 0x280, 4, 0x0, 0x284, 0),
+-	PLL(CLK_APMIXED_AUD1PLL, "aud1pll", 0x2a0, 0x2ac, 0x1, 0, 31, 0x2a0, 4, 0x300, 0x2a4, 0),
+-	PLL(CLK_APMIXED_AUD2PLL, "aud2pll", 0x2b0, 0x2bc, 0x1, 0, 31, 0x2b0, 4, 0x304, 0x2b4, 0),
++	PLL_TUNER(CLK_APMIXED_AUD1PLL, "aud1pll", 0x2a0, 0x2ac, 0x1, 0, 31, 0x2a0, 4, 0x300, 0x014, 10, 0x2a4, 0),
++	PLL_TUNER(CLK_APMIXED_AUD2PLL, "aud2pll", 0x2b0, 0x2bc, 0x1, 0, 31, 0x2b0, 4, 0x304, 0x014, 11, 0x2b4, 0),
+ 	PLL(CLK_APMIXED_LVDSPLL, "lvdspll", 0x2c0, 0x2cc, 0x1, 0, 21, 0x2c0, 4, 0x0, 0x2c4, 0),
+ };
+ 
+@@ -1060,16 +1083,20 @@ static void __init mt8163_cpufreq_clock_probe(void)
+ 
+ static void mt8163_cpu_mux_switch(u32 sel)
+ {
++	unsigned long flags;
+ 	u32 val;
+ 
+ 	if (sel == MT8163_CKMUX_MAINPLL || sel == MT8163_CKMUX_UNIVPLL) {
+ 		/* enable gating cell before switching to a divided PLL */
++		spin_lock_irqsave(&mt8163_clk_lock, flags);
+ 		val = readl(mt8163_cpufreq_topck + MT8163_CLK_MISC_CFG_0);
+ 		val = (val & ~MT8163_GATE_MASK) | (0x3 << MT8163_GATE_SHIFT);
+ 		writel(val, mt8163_cpufreq_topck + MT8163_CLK_MISC_CFG_0);
++		spin_unlock_irqrestore(&mt8163_clk_lock, flags);
+ 		udelay(3);
+ 	}
+ 
++	spin_lock_irqsave(&mt8163_clk_lock, flags);
+ 	val = readl(mt8163_cpufreq_infra + MT8163_TOP_CKMUXSEL);
+ 	val = (val & ~0x3) | sel;
+ 	writel(val, mt8163_cpufreq_infra + MT8163_TOP_CKMUXSEL);
+@@ -1080,6 +1107,7 @@ static void mt8163_cpu_mux_switch(u32 sel)
+ 		val = (val & ~MT8163_GATE_MASK) | (0x0 << MT8163_GATE_SHIFT);
+ 		writel(val, mt8163_cpufreq_topck + MT8163_CLK_MISC_CFG_0);
+ 	}
++	spin_unlock_irqrestore(&mt8163_clk_lock, flags);
+ }
+ 
+ /* Safe ARMPLL set_rate with CPU clock mux handoff.
+diff --git a/drivers/clk/mediatek/clk-pll.c b/drivers/clk/mediatek/clk-pll.c
+--- a/drivers/clk/mediatek/clk-pll.c
++++ b/drivers/clk/mediatek/clk-pll.c
+@@ -101,10 +101,12 @@ static void __mtk_pll_tuner_disable(struct mtk_clk_pll *pll)
+ static void mtk_pll_set_rate_regs(struct mtk_clk_pll *pll, u32 pcw,
+ 		int postdiv)
+ {
++	bool prepared = mtk_pll_is_prepared(&pll->hw);
+ 	u32 chg, val;
+ 
+ 	/* disable tuner */
+-	__mtk_pll_tuner_disable(pll);
++	if (prepared)
++		__mtk_pll_tuner_disable(pll);
+ 
+ 	/* set postdiv */
+ 	val = readl(pll->pd_addr);
+@@ -122,16 +124,21 @@ static void mtk_pll_set_rate_regs(struct mtk_clk_pll *pll, u32 pcw,
+ 			pll->data->pcw_shift);
+ 	val |= pcw << pll->data->pcw_shift;
+ 	writel(val, pll->pcw_addr);
+-	chg = readl(pll->pcw_chg_addr) |
+-	      BIT(pll->data->pcw_chg_bit ? : PCW_CHG_BIT);
+-	writel(chg, pll->pcw_chg_addr);
++	if (prepared) {
++		chg = readl(pll->pcw_chg_addr) |
++		      BIT(pll->data->pcw_chg_bit ? : PCW_CHG_BIT);
++		writel(chg, pll->pcw_chg_addr);
++	}
+ 	if (pll->tuner_addr)
+-		writel(val + 1, pll->tuner_addr);
++		writel(pll->tuner_en_addr ? (pcw + 1) : (val + 1),
++		       pll->tuner_addr);
+ 
+-	/* restore tuner_en */
+-	__mtk_pll_tuner_enable(pll);
++	if (prepared) {
++		/* restore tuner_en */
++		__mtk_pll_tuner_enable(pll);
+ 
+-	udelay(20);
++		udelay(20);
++	}
+ }
+ 
+ /*
+@@ -268,6 +275,10 @@ int mtk_pll_prepare(struct clk_hw *hw)
+ 		writel(r, pll->base_addr + REG_CON0);
+ 	}
+ 
++	writel(readl(pll->pcw_chg_addr) |
++	       BIT(pll->data->pcw_chg_bit ? : PCW_CHG_BIT),
++	       pll->pcw_chg_addr);
++
+ 	__mtk_pll_tuner_enable(pll);
+ 
+ 	udelay(20);

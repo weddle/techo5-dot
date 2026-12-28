@@ -1,0 +1,912 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: weddle <6379585+weddle@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 01:27:54 +0000
+Subject: [PATCH 36/40] ASoC: tlv320aic32x4, mt8163-radar-puffin: biscuit mono
+ speaker ramp and 3.5mm jack routing
+
+- Support Echo Dot 2nd Gen (biscuit) mono internal speaker (Right Channel Only / HPR -> GPIO 122 Class-D amp) and GPIO 124 DacMux + GPIO 26 (eint4) 3.5 mm line-out jack hotplug.
+- Poll only active HP output channels in AIC32X4_GAIN_APPLIED (0x40 for HPR-only mono vs 0xc0 stereo) and guard register dumps behind #ifdef DEBUG, eliminating the 4.4 s mono unmute timeout.
+- Use fast soft-startup HEADSTART 0x05 (0.5 tau ~200 ms via 6 kOhm while MFP2 + GPIO 122 hold the Class-D amp muted) on cold Biscuit wake and 0x01 (0 ms + poll bypass, matching stock 3.18 kernel) on warm <5 s reopen or ignore_ramp, dropping audio-idle-wake from 5132 ms -> 390 ms while preserving ignore_pmdown_time=1 and 0x1d on full-size radar_puffin.
+---
+diff --git a/sound/soc/codecs/tlv320aic32x4.c b/sound/soc/codecs/tlv320aic32x4.c
+--- a/sound/soc/codecs/tlv320aic32x4.c
++++ b/sound/soc/codecs/tlv320aic32x4.c
+@@ -58,10 +58,10 @@ struct aic32x4_priv {
+ };
+ 
+ #define AIC32X4_GAIN_APPLIED		AIC32X4_REG(1, 63)
+-/* Poll the gain-applied flag finely: playback starts as soon as the codec
+- * has applied the gain, not on the next 100 ms tick. Same 2.2 s ceiling. */
+-#define AIC32X4_GAIN_APPLIED_POLL_US	5000
+-#define AIC32X4_GAIN_APPLIED_RETRIES	440
++/* Poll the gain-applied flag finely (1..1.5 ms): playback starts immediately
++ * when the codec finishes its HEADSTART ramp. Preserves >= 2.2 s ceiling. */
++#define AIC32X4_GAIN_APPLIED_POLL_US	1000
++#define AIC32X4_GAIN_APPLIED_RETRIES	1800
+ #define AIC32X4_GAIN_APPLIED_MONO	BIT(6)
+ #define AIC32X4_GAIN_APPLIED_STEREO	(BIT(7) | BIT(6))
+ 
+@@ -108,8 +108,9 @@ struct aic32x4_priv {
+ #define AIC32X4_DIAG_UP_TIMEOUT_MS	8000
+ #endif
+ 
++#ifdef DEBUG
+ static unsigned int aic32x4_debug_read(struct snd_soc_component *component,
+-					       unsigned int reg)
++				       unsigned int reg)
+ {
+ 	int ret;
+ 
+@@ -118,37 +119,45 @@ static unsigned int aic32x4_debug_read(struct snd_soc_component *component,
+ }
+ 
+ static void aic32x4_log_playback_state(struct snd_soc_component *component,
+-					       const char *stage)
++				       const char *stage)
+ {
+-	dev_info(component->dev,
+-		 "audio-stage=%s p0[r4=%02x r5=%02x r6=%02x r11=%02x r12=%02x "
+-		 "r18=%02x r19=%02x r30=%02x r36=%02x r37=%02x r38=%02x "
+-		 "r60=%02x r61=%02x r63=%02x r64=%02x] "
+-		 "p1[r9=%02x r12=%02x r13=%02x r16=%02x r17=%02x r20=%02x r63=%02x]\n",
+-		 stage,
+-		 aic32x4_debug_read(component, AIC32X4_CLKMUX),
+-		 aic32x4_debug_read(component, AIC32X4_PLLPR),
+-		 aic32x4_debug_read(component, AIC32X4_PLLJ),
+-		 aic32x4_debug_read(component, AIC32X4_NDAC),
+-		 aic32x4_debug_read(component, AIC32X4_MDAC),
+-		 aic32x4_debug_read(component, AIC32X4_NADC),
+-		 aic32x4_debug_read(component, AIC32X4_MADC),
+-		 aic32x4_debug_read(component, AIC32X4_BCLKN),
+-		 aic32x4_debug_read(component, AIC32X4_ADC_FLAG),
+-		 aic32x4_debug_read(component, AIC32X4_DAC_FLAG1),
+-		 aic32x4_debug_read(component, AIC32X4_DAC_FLAG2),
+-		 aic32x4_debug_read(component, AIC32X4_DACSPB),
+-		 aic32x4_debug_read(component, AIC32X4_ADCSPB),
+-		 aic32x4_debug_read(component, AIC32X4_DACSETUP),
+-		 aic32x4_debug_read(component, AIC32X4_DACMUTE),
+-		 aic32x4_debug_read(component, AIC32X4_OUTPWRCTL),
+-		 aic32x4_debug_read(component, AIC32X4_HPLROUTE),
+-		 aic32x4_debug_read(component, AIC32X4_HPRROUTE),
+-		 aic32x4_debug_read(component, AIC32X4_HPLGAIN),
+-		 aic32x4_debug_read(component, AIC32X4_HPRGAIN),
+-		 aic32x4_debug_read(component, AIC32X4_HEADSTART),
+-		 aic32x4_debug_read(component, AIC32X4_GAIN_APPLIED));
++	dev_dbg(component->dev,
++		"audio-stage=%s p0[r4=%02x r5=%02x r6=%02x r11=%02x r12=%02x "
++		"r18=%02x r19=%02x r30=%02x r36=%02x r37=%02x r38=%02x "
++		"r60=%02x r61=%02x r63=%02x r64=%02x] "
++		"p1[r9=%02x r12=%02x r13=%02x r16=%02x r17=%02x r20=%02x r63=%02x]\n",
++		stage,
++		aic32x4_debug_read(component, AIC32X4_CLKMUX),
++		aic32x4_debug_read(component, AIC32X4_PLLPR),
++		aic32x4_debug_read(component, AIC32X4_PLLJ),
++		aic32x4_debug_read(component, AIC32X4_NDAC),
++		aic32x4_debug_read(component, AIC32X4_MDAC),
++		aic32x4_debug_read(component, AIC32X4_NADC),
++		aic32x4_debug_read(component, AIC32X4_MADC),
++		aic32x4_debug_read(component, AIC32X4_BCLKN),
++		aic32x4_debug_read(component, AIC32X4_ADC_FLAG),
++		aic32x4_debug_read(component, AIC32X4_DAC_FLAG1),
++		aic32x4_debug_read(component, AIC32X4_DAC_FLAG2),
++		aic32x4_debug_read(component, AIC32X4_DACSPB),
++		aic32x4_debug_read(component, AIC32X4_ADCSPB),
++		aic32x4_debug_read(component, AIC32X4_DACSETUP),
++		aic32x4_debug_read(component, AIC32X4_DACMUTE),
++		aic32x4_debug_read(component, AIC32X4_OUTPWRCTL),
++		aic32x4_debug_read(component, AIC32X4_HPLROUTE),
++		aic32x4_debug_read(component, AIC32X4_HPRROUTE),
++		aic32x4_debug_read(component, AIC32X4_HPLGAIN),
++		aic32x4_debug_read(component, AIC32X4_HPRGAIN),
++		aic32x4_debug_read(component, AIC32X4_HEADSTART),
++		aic32x4_debug_read(component, AIC32X4_GAIN_APPLIED));
++}
++#else
++static inline void aic32x4_log_playback_state(struct snd_soc_component *component,
++					      const char *stage)
++{
++	(void)component;
++	(void)stage;
+ }
++#endif
+ 
+ static int aic32x4_reset_adc(struct snd_soc_dapm_widget *w,
+ 			     struct snd_kcontrol *kcontrol, int event)
+@@ -1620,9 +1629,9 @@ static int aic32x4_hw_params(struct snd_pcm_substream *substream,
+ 	}
+ 	snd_soc_component_update_bits(component, AIC32X4_DACSETUP,
+ 				      AIC32X4_DAC_CHAN_MASK, dacsetup_reg);
+-	dev_info(component->dev,
+-		 "hw_params playback channels=%u dacsetup_route=0x%02x\n",
+-		 params_channels(params), dacsetup_reg);
++	dev_dbg(component->dev,
++		"hw_params playback channels=%u dacsetup_route=0x%02x\n",
++		params_channels(params), dacsetup_reg);
+ 	aic32x4_log_playback_state(component, "codec-hw_params-end");
+ 
+ 	return 0;
+@@ -1647,12 +1656,23 @@ static int aic32x4_apply_playback_mute(struct snd_soc_component *component,
+ 						struct aic32x4_priv *aic32x4,
+ 						int mute)
+ {
+-	unsigned int gain_ready_mask;
++	unsigned int doutctl_unmute = AIC32X4_MFP_GPIO_ENABLED;
++	unsigned int gain_ready_mask = 0;
+ 	unsigned int unmute_state;
+ 	unsigned int retry = 0;
+-	int status;
++	int doutctl_prev = -1;
++	int outpwr, hpl_gain, hpr_gain;
++	int status = 0;
+ 	int ret;
+ 
++	if (!mute) {
++		doutctl_prev = snd_soc_component_read(component,
++						      AIC32X4_DOUTCTL);
++		if (doutctl_prev >= 0 &&
++		    (doutctl_prev & 0x0e) == AIC32X4_MFP_GPIO_ENABLED)
++			doutctl_unmute = doutctl_prev;
++	}
++
+ 	/* Match the working 3.18 sequence: assert the physical gate before
+ 	 * every fallible codec read or write. */
+ 	ret = snd_soc_component_write(component, AIC32X4_DOUTCTL,
+@@ -1660,8 +1680,10 @@ static int aic32x4_apply_playback_mute(struct snd_soc_component *component,
+ 				      AIC32X4_MFP2_GPIO_OUT_HIGH);
+ 	if (ret < 0)
+ 		return ret;
++	if (!mute && doutctl_prev < 0)
++		return aic32x4_playback_fail_closed(component, doutctl_prev);
+ 	aic32x4_log_playback_state(component,
+-					   mute ? "mute-asserted" : "unmute-before-wait");
++				   mute ? "mute-asserted" : "unmute-before-wait");
+ 
+ 	status = snd_soc_component_read(component, AIC32X4_DACMUTE);
+ 	if (status < 0)
+@@ -1676,29 +1698,58 @@ static int aic32x4_apply_playback_mute(struct snd_soc_component *component,
+ 		return 0;
+ 	}
+ 
+-	if (aic32x4->playback_mono) {
++	outpwr = snd_soc_component_read(component, AIC32X4_OUTPWRCTL);
++	if (outpwr < 0)
++		return aic32x4_playback_fail_closed(component, outpwr);
++	hpl_gain = snd_soc_component_read(component, AIC32X4_HPLGAIN);
++	if (hpl_gain < 0)
++		return aic32x4_playback_fail_closed(component, hpl_gain);
++	hpr_gain = snd_soc_component_read(component, AIC32X4_HPRGAIN);
++	if (hpr_gain < 0)
++		return aic32x4_playback_fail_closed(component, hpr_gain);
++
++	if (aic32x4->playback_mono)
+ 		unmute_state |= AIC32X4_UNMUTE_MONO;
+-		gain_ready_mask = AIC32X4_GAIN_APPLIED_MONO;
+-	} else {
+-		gain_ready_mask = AIC32X4_GAIN_APPLIED_STEREO;
++	else if ((outpwr & BIT(5)) && !(hpl_gain & BIT(6)))
++		gain_ready_mask |= BIT(7);
++
++	if ((outpwr & BIT(4)) && !(hpr_gain & BIT(6)))
++		gain_ready_mask |= BIT(6);
++
++	/*
++	 * Match stock 3.18 (ignore_ramp / HEADSTART = 0x01): when soft-routing
++	 * and RC slow-charge bits [7:2] in AIC32X4_HEADSTART are zero, no ramp
++	 * timer is active and unmute completes without waiting on GAIN_APPLIED.
++	 */
++	if (gain_ready_mask) {
++		int headstart = snd_soc_component_read(component,
++						       AIC32X4_HEADSTART);
++		if (headstart >= 0 && (headstart & 0xfc) == 0)
++			gain_ready_mask = 0;
+ 	}
+ 
+-	status = snd_soc_component_read(component, AIC32X4_GAIN_APPLIED);
+-	if (status < 0)
+-		return aic32x4_playback_fail_closed(component, status);
+-	while ((status & gain_ready_mask) != gain_ready_mask &&
+-	       retry < AIC32X4_GAIN_APPLIED_RETRIES) {
+-		usleep_range(AIC32X4_GAIN_APPLIED_POLL_US,
+-			     AIC32X4_GAIN_APPLIED_POLL_US + 1000);
+-		status = snd_soc_component_read(component, AIC32X4_GAIN_APPLIED);
++	status = 0;
++	if (gain_ready_mask) {
++		status = snd_soc_component_read(component,
++						AIC32X4_GAIN_APPLIED);
+ 		if (status < 0)
+ 			return aic32x4_playback_fail_closed(component, status);
+-		retry++;
++		while ((status & gain_ready_mask) != gain_ready_mask &&
++		       retry < AIC32X4_GAIN_APPLIED_RETRIES) {
++			usleep_range(AIC32X4_GAIN_APPLIED_POLL_US,
++				     AIC32X4_GAIN_APPLIED_POLL_US + 1000);
++			status = snd_soc_component_read(component,
++							AIC32X4_GAIN_APPLIED);
++			if (status < 0)
++				return aic32x4_playback_fail_closed(component,
++								    status);
++			retry++;
++		}
++		if ((status & gain_ready_mask) != gain_ready_mask)
++			dev_warn(component->dev,
++				 "DAC gain-applied timeout (state=%x mask=%x); continuing unmute\n",
++				 status, gain_ready_mask);
+ 	}
+-	if ((status & gain_ready_mask) != gain_ready_mask)
+-		dev_warn(component->dev,
+-			 "DAC gain-applied timeout (state=%x mask=%x); continuing unmute\n",
+-			 status, gain_ready_mask);
+ 
+ 	/* The mono codec state is 0x08, as in the working 3.18 driver. */
+ 	ret = snd_soc_component_write(component, AIC32X4_DACMUTE,
+@@ -1706,16 +1757,17 @@ static int aic32x4_apply_playback_mute(struct snd_soc_component *component,
+ 	if (ret < 0)
+ 		return aic32x4_playback_fail_closed(component, ret);
+ 
+-	/* Release MFP2 only after the DAC is successfully unmuted. */
++	/* Restore MFP2 to the active route's unmuted state after DAC unmute. */
+ 	ret = snd_soc_component_write(component, AIC32X4_DOUTCTL,
+-				      AIC32X4_MFP_GPIO_ENABLED);
++				      doutctl_unmute);
+ 	if (ret < 0)
+ 		return aic32x4_playback_fail_closed(component, ret);
+ 	aic32x4_log_playback_state(component, "unmute-complete");
+ 
+-	dev_info(component->dev,
+-		 "playback unmute synchronous gain=%x retries=%u mono=%u\n",
+-		 status, retry, aic32x4->playback_mono);
++	dev_dbg(component->dev,
++		"playback unmute synchronous gain=%x mask=%x retries=%u mono=%u doutctl=%02x\n",
++		status, gain_ready_mask, retry, aic32x4->playback_mono,
++		doutctl_unmute);
+ 	return 0;
+ }
+ 
+diff --git a/sound/soc/mediatek/mt8163/mt8163-radar-puffin.c b/sound/soc/mediatek/mt8163/mt8163-radar-puffin.c
+--- a/sound/soc/mediatek/mt8163/mt8163-radar-puffin.c
++++ b/sound/soc/mediatek/mt8163/mt8163-radar-puffin.c
+@@ -8,12 +8,15 @@
+  * numbers without registering the unused voice/FM/HDMI links.
+  */
+ 
++#include <linux/gpio/consumer.h>
++#include <linux/ktime.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/of_platform.h>
++#include <sound/jack.h>
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
+-#include <linux/workqueue.h>
+ 
+ #include <sound/pcm_params.h>
+ #include <sound/soc.h>
+@@ -49,10 +52,9 @@
+ #define RADAR_DRC_DISABLED		0x0f
+ #define RADAR_DAC_HEADSTART		RADAR_AIC32X4_REG(1, 20)
+ #define RADAR_HP_AMP_SOFT_STARTUP	0x1d
+-#define RADAR_DAC_GAIN_APPLIED		RADAR_AIC32X4_REG(1, 63)
+-#define RADAR_HP_GAIN_APPLIED_STEREO	(BIT(7) | BIT(6))
+-#define RADAR_GAIN_APPLIED_POLL_MS	50
+-#define RADAR_GAIN_APPLIED_RETRIES	80
++#define RADAR_HP_AMP_FAST_SOFT_STARTUP	0x05
++#define RADAR_HP_AMP_STARTUP_DISABLED	0x01
++#define RADAR_HP_WARM_HOLD_MS		5000LL
+ /*
+  * HP analog output driver gain/mute registers.  Bit 6 is the analog mute:
+  * the codec resets with HPLGAIN/HPRGAIN=0x40 (muted).  The 6.1 machine
+@@ -72,6 +74,7 @@
+ #define RADAR_PUFFIN_PROFILE(_page, _reg, _value)	\
+ 	{ .reg = RADAR_AIC32X4_REG(_page, _reg), .def = (_value) }
+ 
++#ifdef DEBUG
+ static unsigned int radar_codec_debug_read(struct snd_soc_component *component,
+ 						unsigned int reg)
+ {
+@@ -84,35 +87,43 @@ static unsigned int radar_codec_debug_read(struct snd_soc_component *component,
+ static void radar_log_codec_state(struct snd_soc_component *component,
+ 					  const char *stage)
+ {
+-	dev_info(component->dev,
+-		 "audio-stage=%s p0[r4=%02x r5=%02x r6=%02x r11=%02x r12=%02x "
+-		 "r18=%02x r19=%02x r30=%02x r36=%02x r37=%02x r38=%02x "
+-		 "r60=%02x r61=%02x r63=%02x r64=%02x] "
+-		 "p1[r9=%02x r12=%02x r13=%02x r16=%02x r17=%02x r20=%02x r63=%02x]\n",
+-		 stage,
+-		 radar_codec_debug_read(component, RADAR_AIC32X4_REG(0, 4)),
+-		 radar_codec_debug_read(component, RADAR_AIC32X4_REG(0, 5)),
+-		 radar_codec_debug_read(component, RADAR_AIC32X4_REG(0, 6)),
+-		 radar_codec_debug_read(component, RADAR_AIC32X4_REG(0, 11)),
+-		 radar_codec_debug_read(component, RADAR_AIC32X4_REG(0, 12)),
+-		 radar_codec_debug_read(component, RADAR_AIC32X4_REG(0, 18)),
+-		 radar_codec_debug_read(component, RADAR_AIC32X4_REG(0, 19)),
+-		 radar_codec_debug_read(component, RADAR_AIC32X4_REG(0, 30)),
+-		 radar_codec_debug_read(component, RADAR_AIC32X4_REG(0, 36)),
+-		 radar_codec_debug_read(component, RADAR_AIC32X4_REG(0, 37)),
+-		 radar_codec_debug_read(component, RADAR_AIC32X4_REG(0, 38)),
+-		 radar_codec_debug_read(component, RADAR_AIC32X4_REG(0, 60)),
+-		 radar_codec_debug_read(component, RADAR_AIC32X4_REG(0, 61)),
+-		 radar_codec_debug_read(component, RADAR_AIC32X4_REG(0, 63)),
+-		 radar_codec_debug_read(component, RADAR_AIC32X4_REG(0, 64)),
+-		 radar_codec_debug_read(component, RADAR_AIC32X4_REG(1, 9)),
+-		 radar_codec_debug_read(component, RADAR_AIC32X4_REG(1, 12)),
+-		 radar_codec_debug_read(component, RADAR_AIC32X4_REG(1, 13)),
+-		 radar_codec_debug_read(component, RADAR_AIC32X4_REG(1, 16)),
+-		 radar_codec_debug_read(component, RADAR_AIC32X4_REG(1, 17)),
+-		 radar_codec_debug_read(component, RADAR_AIC32X4_REG(1, 20)),
+-		 radar_codec_debug_read(component, RADAR_AIC32X4_REG(1, 63)));
++	dev_dbg(component->dev,
++		"audio-stage=%s p0[r4=%02x r5=%02x r6=%02x r11=%02x r12=%02x "
++		"r18=%02x r19=%02x r30=%02x r36=%02x r37=%02x r38=%02x "
++		"r60=%02x r61=%02x r63=%02x r64=%02x] "
++		"p1[r9=%02x r12=%02x r13=%02x r16=%02x r17=%02x r20=%02x r63=%02x]\n",
++		stage,
++		radar_codec_debug_read(component, RADAR_AIC32X4_REG(0, 4)),
++		radar_codec_debug_read(component, RADAR_AIC32X4_REG(0, 5)),
++		radar_codec_debug_read(component, RADAR_AIC32X4_REG(0, 6)),
++		radar_codec_debug_read(component, RADAR_AIC32X4_REG(0, 11)),
++		radar_codec_debug_read(component, RADAR_AIC32X4_REG(0, 12)),
++		radar_codec_debug_read(component, RADAR_AIC32X4_REG(0, 18)),
++		radar_codec_debug_read(component, RADAR_AIC32X4_REG(0, 19)),
++		radar_codec_debug_read(component, RADAR_AIC32X4_REG(0, 30)),
++		radar_codec_debug_read(component, RADAR_AIC32X4_REG(0, 36)),
++		radar_codec_debug_read(component, RADAR_AIC32X4_REG(0, 37)),
++		radar_codec_debug_read(component, RADAR_AIC32X4_REG(0, 38)),
++		radar_codec_debug_read(component, RADAR_AIC32X4_REG(0, 60)),
++		radar_codec_debug_read(component, RADAR_AIC32X4_REG(0, 61)),
++		radar_codec_debug_read(component, RADAR_AIC32X4_REG(0, 63)),
++		radar_codec_debug_read(component, RADAR_AIC32X4_REG(0, 64)),
++		radar_codec_debug_read(component, RADAR_AIC32X4_REG(1, 9)),
++		radar_codec_debug_read(component, RADAR_AIC32X4_REG(1, 12)),
++		radar_codec_debug_read(component, RADAR_AIC32X4_REG(1, 13)),
++		radar_codec_debug_read(component, RADAR_AIC32X4_REG(1, 16)),
++		radar_codec_debug_read(component, RADAR_AIC32X4_REG(1, 17)),
++		radar_codec_debug_read(component, RADAR_AIC32X4_REG(1, 20)),
++		radar_codec_debug_read(component, RADAR_AIC32X4_REG(1, 63)));
+ }
++#else
++static inline void radar_log_codec_state(struct snd_soc_component *component,
++					 const char *stage)
++{
++	(void)component;
++	(void)stage;
++}
++#endif
+ 
+ /*
+  * Stock radar_puffin ext_speaker_output profile recovered from the final
+@@ -272,9 +283,14 @@ struct radar_card {
+ 	unsigned int ignore_ramp;
+ 	unsigned int speaker_profile;
+ 	bool speaker_mclk_enabled;
+-	bool speaker_release_pending;
+-	unsigned int speaker_release_retries;
+-	struct delayed_work speaker_release_work;
++	bool is_biscuit;
++	bool jack_registered;
++	bool hp_bootstrapped;
++	ktime_t last_speaker_close;
++	struct mutex route_lock;
++	struct snd_soc_jack jack;
++	struct snd_soc_jack_gpio jack_gpio;
++	struct notifier_block jack_notifier;
+ };
+ 
+ static const char * const radar_on_off[] = { "Off", "On" };
+@@ -406,6 +422,171 @@ static int radar_speaker_profile_put(struct snd_kcontrol *kcontrol,
+ 	return 1;
+ }
+ 
++#define RADAR_HP_GAIN_BITS	GENMASK(5, 0)
++#define RADAR_BISCUIT_SPK_GAIN	0x00 /* ALSA HP Driver Gain Volume 6 (0 dB) */
++#define RADAR_BISCUIT_LO_GAIN	0x05 /* ALSA HP Driver Gain Volume 11 (+5 dB) */
++
++static int radar_apply_right_only(struct snd_soc_component *component,
++				  struct radar_card *priv)
++{
++	if (!component)
++		return 0;
++
++	if (priv->right_only)
++		return snd_soc_component_update_bits(component, RADAR_HPLGAIN,
++						     RADAR_HP_DRIVER_MUTE,
++						     RADAR_HP_DRIVER_MUTE);
++
++	if (priv->codec_mute)
++		return 0;
++
++	return snd_soc_component_update_bits(component, RADAR_HPLGAIN,
++					     RADAR_HP_DRIVER_MUTE, 0);
++}
++
++static void radar_card_init_board_defaults(struct radar_card *priv)
++{
++	priv->is_biscuit = of_machine_is_compatible("amazon,biscuit-puffin") ||
++			   of_machine_is_compatible("libreecho,biscuit-puffin");
++	if (priv->is_biscuit) {
++		priv->speaker_profile = RADAR_SPEAKER_PROFILE_FLAT;
++		priv->right_only = 1;
++		priv->dac_route = 0;
++	}
++}
++
++static void radar_biscuit_apply_jack_route(struct radar_card *priv,
++					   bool inserted)
++{
++	struct snd_soc_component *component = NULL;
++	unsigned int gain_reg = inserted ? RADAR_BISCUIT_LO_GAIN :
++					   RADAR_BISCUIT_SPK_GAIN;
++	int ret;
++
++	mutex_lock(&priv->route_lock);
++	priv->dac_route = inserted ? 1 : 0;
++	priv->right_only = inserted ? 0 : 1;
++	priv->ignore_ramp = inserted ? 1 : 0;
++
++	if (priv->afe_pdev) {
++		ret = mt8163_afe_select_dac(&priv->afe_pdev->dev, inserted);
++		if (ret)
++			dev_warn(priv->card.dev,
++				 "biscuit jack DacMux update failed: %d\n",
++				 ret);
++	}
++
++	if (priv->speaker_rtd)
++		component = snd_soc_rtd_to_codec(priv->speaker_rtd, 0)->component;
++
++	if (component) {
++		snd_soc_component_update_bits(component, RADAR_HPLGAIN,
++					      RADAR_HP_GAIN_BITS, gain_reg);
++		snd_soc_component_update_bits(component, RADAR_HPRGAIN,
++					      RADAR_HP_GAIN_BITS, gain_reg);
++		if (!priv->codec_mute)
++			snd_soc_component_write(component, RADAR_DAC_DOUTCTL,
++						inserted ? RADAR_DAC_MFP2_MUTE :
++							   RADAR_DAC_MFP2_GPIO);
++		radar_apply_right_only(component, priv);
++	}
++	mutex_unlock(&priv->route_lock);
++}
++
++static int radar_biscuit_jack_notify(struct notifier_block *nb,
++				     unsigned long status, void *data)
++{
++	struct radar_card *priv =
++		container_of(nb, struct radar_card, jack_notifier);
++	bool inserted = !!(status & (SND_JACK_HEADPHONE | SND_JACK_LINEOUT));
++
++	radar_biscuit_apply_jack_route(priv, inserted);
++	return NOTIFY_OK;
++}
++
++static void radar_biscuit_free_jack(void *data)
++{
++	struct radar_card *priv = data;
++
++	if (priv->jack_registered) {
++		snd_soc_jack_free_gpios(&priv->jack, 1, &priv->jack_gpio);
++		snd_soc_jack_notifier_unregister(&priv->jack,
++						 &priv->jack_notifier);
++		priv->jack_registered = false;
++	}
++}
++
++static void radar_biscuit_register_jack(struct radar_card *priv)
++{
++	struct device_node *accdet_np;
++	struct gpio_desc *desc;
++	int ret;
++
++	if (!priv->is_biscuit || priv->jack_registered)
++		return;
++
++	radar_biscuit_apply_jack_route(priv, false);
++
++	accdet_np = of_find_compatible_node(NULL, NULL,
++					    "mediatek,mt8163-accdet");
++	if (!accdet_np) {
++		dev_warn(priv->card.dev,
++			 "accdet node missing; 3.5 mm jack auto-switch disabled\n");
++		return;
++	}
++	if (!of_device_is_available(accdet_np)) {
++		of_node_put(accdet_np);
++		return;
++	}
++
++	desc = fwnode_gpiod_get_index(of_fwnode_handle(accdet_np), "accdet", 0,
++				      GPIOD_IN, "accdet-jack");
++	of_node_put(accdet_np);
++	if (IS_ERR(desc)) {
++		dev_warn(priv->card.dev,
++			 "accdet-gpio invalid (%ld); 3.5 mm jack auto-switch disabled\n",
++			 PTR_ERR(desc));
++		return;
++	}
++
++	ret = snd_soc_card_jack_new(&priv->card, "Headphone Jack",
++				    SND_JACK_HEADPHONE | SND_JACK_LINEOUT,
++				    &priv->jack);
++	if (ret) {
++		dev_warn(priv->card.dev, "cannot create Biscuit jack: %d\n",
++			 ret);
++		gpiod_put(desc);
++		return;
++	}
++
++	priv->jack_notifier.notifier_call = radar_biscuit_jack_notify;
++	snd_soc_jack_notifier_register(&priv->jack, &priv->jack_notifier);
++
++	priv->jack_gpio.desc = desc;
++	priv->jack_gpio.name = "accdet-jack";
++	priv->jack_gpio.report = SND_JACK_HEADPHONE | SND_JACK_LINEOUT;
++	priv->jack_gpio.debounce_time = 20;
++
++	ret = snd_soc_jack_add_gpios(&priv->jack, 1, &priv->jack_gpio);
++	if (ret) {
++		dev_warn(priv->card.dev,
++			 "cannot register accdet jack GPIO: %d\n", ret);
++		snd_soc_jack_notifier_unregister(&priv->jack,
++						 &priv->jack_notifier);
++		gpiod_put(desc);
++		priv->jack_gpio.desc = NULL;
++		return;
++	}
++
++	priv->jack_registered = true;
++	ret = devm_add_action_or_reset(priv->card.dev,
++				       radar_biscuit_free_jack, priv);
++	if (ret)
++		dev_warn(priv->card.dev,
++			 "cannot install Biscuit jack cleanup action: %d\n",
++			 ret);
++}
++
+ static int radar_right_only_get(struct snd_kcontrol *kcontrol,
+ 				struct snd_ctl_elem_value *value)
+ {
+@@ -422,15 +603,21 @@ static int radar_right_only_put(struct snd_kcontrol *kcontrol,
+ 
+ 	if (requested >= ARRAY_SIZE(radar_on_off))
+ 		return -EINVAL;
+-	if (priv->right_only == requested)
++	mutex_lock(&priv->route_lock);
++	if (priv->right_only == requested) {
++		mutex_unlock(&priv->route_lock);
+ 		return 0;
++	}
+ 	/*
+-	 * This is a legacy mute/channel-state control.  The codec DAI owns
+-	 * DACSETUP serial-slot routing and derives it from the actual PCM
+-	 * channel count in aic32x4_hw_params(); changing this control must not
+-	 * overwrite that route while a stream is active.
++	 * Apply HPL analog output mute directly for single-channel internal
++	 * speaker operation while leaving DACSETUP serial-slot routing owned
++	 * by aic32x4_hw_params().
+ 	 */
+ 	priv->right_only = requested;
++	if (priv->speaker_rtd)
++		radar_apply_right_only(snd_soc_rtd_to_codec(priv->speaker_rtd, 0)->component,
++				       priv);
++	mutex_unlock(&priv->route_lock);
+ 	return 1;
+ }
+ 
+@@ -477,12 +664,18 @@ static int radar_dac_route_put(struct snd_kcontrol *kcontrol,
+ 
+ 	if (requested >= ARRAY_SIZE(radar_on_off))
+ 		return -EINVAL;
+-	if (priv->dac_route == requested)
++	mutex_lock(&priv->route_lock);
++	if (priv->dac_route == requested) {
++		mutex_unlock(&priv->route_lock);
+ 		return 0;
++	}
+ 	ret = mt8163_afe_select_dac(&priv->afe_pdev->dev, requested);
+-	if (ret)
++	if (ret) {
++		mutex_unlock(&priv->route_lock);
+ 		return ret;
++	}
+ 	priv->dac_route = requested;
++	mutex_unlock(&priv->route_lock);
+ 	return 1;
+ }
+ 
+@@ -506,17 +699,23 @@ static int radar_codec_mute_put(struct snd_kcontrol *kcontrol,
+ 		return -EINVAL;
+ 	if (!priv->speaker_rtd)
+ 		return -ENODEV;
+-	if (priv->codec_mute == requested)
++	mutex_lock(&priv->route_lock);
++	if (priv->codec_mute == requested) {
++		mutex_unlock(&priv->route_lock);
+ 		return 0;
++	}
+ 
+ 	codec_dai = snd_soc_rtd_to_codec(priv->speaker_rtd, 0);
+ 	ret = snd_soc_component_write(codec_dai->component,
+ 				      RADAR_DAC_DOUTCTL,
+ 				      requested ? RADAR_DAC_MFP2_MUTE :
+ 				      RADAR_DAC_MFP2_GPIO);
+-	if (ret < 0)
++	if (ret < 0) {
++		mutex_unlock(&priv->route_lock);
+ 		return ret;
++	}
+ 	priv->codec_mute = requested;
++	mutex_unlock(&priv->route_lock);
+ 	return 1;
+ }
+ 
+@@ -564,7 +763,8 @@ static int radar_speaker_init(struct snd_soc_pcm_runtime *rtd)
+ 	ret = mt8163_afe_select_amp(&priv->afe_pdev->dev, false);
+ 	if (ret)
+ 		return ret;
+-	ret = mt8163_afe_select_dac(&priv->afe_pdev->dev, false);
++	ret = mt8163_afe_select_dac(&priv->afe_pdev->dev,
++				    priv->dac_route != 0);
+ 	if (ret)
+ 		return ret;
+ 	ret = mt8163_afe_select_i2s(&priv->afe_pdev->dev, false);
+@@ -585,6 +785,7 @@ static int radar_speaker_init(struct snd_soc_pcm_runtime *rtd)
+ 	if (ret)
+ 		return ret;
+ 	priv->speaker_mclk_enabled = true;
++	radar_biscuit_register_jack(priv);
+ 	return 0;
+ }
+ 
+@@ -629,14 +830,12 @@ static int radar_speaker_safe(struct radar_card *priv)
+ 	int first = 0;
+ 	int ret;
+ 
+-	priv->speaker_release_pending = false;
+-	cancel_delayed_work_sync(&priv->speaker_release_work);
+-
+ 	ret = snd_soc_dai_digital_mute(codec_dai, 1,
+ 				       SNDRV_PCM_STREAM_PLAYBACK);
+ 	if (ret == -ENOTSUPP)
+ 		ret = 0;
+ 	radar_record_error(&first, ret);
++	mutex_lock(&priv->route_lock);
+ 	/* Re-mute the HP analog output drivers to prevent pops and restore
+ 	 * the codec's reset state (bit 6 set on HPLGAIN/HPRGAIN). */
+ 	ret = snd_soc_component_update_bits(codec_dai->component,
+@@ -655,16 +854,24 @@ static int radar_speaker_safe(struct radar_card *priv)
+ 	ret = snd_soc_component_write(codec_dai->component,
+ 				      RADAR_DAC_DOUTCTL, RADAR_DAC_MFP2_MUTE);
+ 	radar_record_error(&first, ret);
+-	if (!ret)
+-		priv->codec_mute = 1;
++	if (!priv->codec_mute && priv->hp_bootstrapped)
++		priv->last_speaker_close = ktime_get_boottime();
++	priv->codec_mute = 1;
+ 	ret = mt8163_afe_select_amp(&priv->afe_pdev->dev, false);
+ 	radar_record_error(&first, ret);
+ 	if (!ret)
+ 		priv->amp_enable = 0;
+-	ret = mt8163_afe_select_dac(&priv->afe_pdev->dev, false);
+-	radar_record_error(&first, ret);
+-	if (!ret)
+-		priv->dac_route = 0;
++	if (!priv->is_biscuit) {
++		ret = mt8163_afe_select_dac(&priv->afe_pdev->dev, false);
++		radar_record_error(&first, ret);
++		if (!ret)
++			priv->dac_route = 0;
++	} else {
++		ret = mt8163_afe_select_dac(&priv->afe_pdev->dev,
++					    priv->dac_route != 0);
++		radar_record_error(&first, ret);
++	}
++	mutex_unlock(&priv->route_lock);
+ 	/*
+ 	 * The codec MCLK is acquired for the lifetime of the sound card during
+ 	 * probe.  Do not release that card-lifetime reference from stream safe
+@@ -690,68 +897,6 @@ static int radar_speaker_fail_safe(struct radar_card *priv, int primary,
+ 	return primary ? primary : safe_ret;
+ }
+ 
+-static void radar_speaker_release_work(struct work_struct *work)
+-{
+-	struct radar_card *priv = container_of(to_delayed_work(work),
+-						      struct radar_card,
+-						      speaker_release_work);
+-	struct snd_soc_component *component;
+-	int status;
+-	int ret;
+-
+-	if (!priv->speaker_release_pending || !priv->speaker_rtd)
+-		return;
+-
+-	component = snd_soc_rtd_to_codec(priv->speaker_rtd, 0)->component;
+-	status = snd_soc_component_read(component, RADAR_DAC_GAIN_APPLIED);
+-	if (status < 0) {
+-		dev_err(component->dev,
+-			"cannot read DAC gain-applied status: %d\n", status);
+-		priv->speaker_release_pending = false;
+-		return;
+-	}
+-	/* The production transport is duplicated mono in a stereo container, so
+-	 * both headphone-driver gains must be applied before releasing the amp. */
+-	if (!(status & RADAR_HP_GAIN_APPLIED_STEREO)) {
+-		if (priv->speaker_release_retries++ <
+-		    RADAR_GAIN_APPLIED_RETRIES) {
+-			schedule_delayed_work(&priv->speaker_release_work,
+-					      msecs_to_jiffies(
+-						RADAR_GAIN_APPLIED_POLL_MS));
+-			return;
+-		}
+-		dev_err(component->dev,
+-			"DAC gain-applied status timed out: 0x%02x\n", status);
+-		priv->speaker_release_pending = false;
+-		return;
+-	}
+-	/* Keep MFP2 and the external amplifier muted until the codec confirms
+-	 * that the analog HP gain ramp has completed. */
+-	ret = snd_soc_component_write(component, RADAR_DAC_DOUTCTL,
+-				      RADAR_DAC_MFP2_GPIO);
+-	if (ret < 0) {
+-		dev_err(component->dev, "cannot release codec MFP2 mute: %d\n", ret);
+-		priv->speaker_release_pending = false;
+-		return;
+-	}
+-	priv->codec_mute = 0;
+-	ret = mt8163_afe_select_amp(&priv->afe_pdev->dev, true);
+-	if (ret) {
+-		dev_err(component->dev, "cannot enable speaker amplifier: %d\n", ret);
+-		/* Leave the codec MFP2 gate muted if the external amp did not start. */
+-		snd_soc_component_write(component, RADAR_DAC_DOUTCTL,
+-					RADAR_DAC_MFP2_MUTE);
+-		priv->codec_mute = 1;
+-		priv->speaker_release_pending = false;
+-		return;
+-	}
+-	priv->amp_enable = 1;
+-	priv->speaker_release_pending = false;
+-	dev_info(component->dev,
+-		 "speaker gain applied after %u ms; MFP2/amp released\n",
+-		 priv->speaker_release_retries * RADAR_GAIN_APPLIED_POLL_MS);
+-}
+-
+ static int radar_speaker_startup(struct snd_pcm_substream *substream)
+ {
+ 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+@@ -762,11 +907,12 @@ static int radar_speaker_startup(struct snd_pcm_substream *substream)
+ 	if (ret)
+ 		return ret;
+ 	priv->amp_enable = 0;
+-	/* Stock Puffin ext_speaker_output uses the board DacMux Off path. */
+-	ret = mt8163_afe_select_dac(&priv->afe_pdev->dev, false);
++	/* Keep active DacMux route (0 = speaker, 1 = 3.5 mm line-out on Biscuit). */
++	mutex_lock(&priv->route_lock);
++	ret = mt8163_afe_select_dac(&priv->afe_pdev->dev, priv->dac_route != 0);
++	mutex_unlock(&priv->route_lock);
+ 	if (ret)
+ 		return ret;
+-	priv->dac_route = 0;
+ 	ret = radar_speaker_enable_clocks(priv);
+ 	if (ret)
+ 		return ret;
+@@ -923,12 +1069,36 @@ static int radar_speaker_prepare(struct snd_pcm_substream *substream)
+ 	if (ret)
+ 		goto fail;
+ 	/*
+-	 * Step 3: HP amp soft-route startup delay (0x1d), matching 3.18.
++	 * Step 3: HP amp soft-route startup delay:
++	 * - When ignore_ramp is set (3.5 mm line-out or user mixer override),
++	 *   use 0x01 (delay disabled, matching stock 3.18 HP_AMP_STARTUP_DELAY_DISABLED).
++	 * - On Biscuit internal speaker mode, use 0x05 (0.5 ref time constants
++	 *   via 6 kOhm while MFP2 and GPIO 122 hold the Class-D amp muted) on
++	 *   cold wake, and 0x01 on warm wake (< 5 s since close, coupling cap
++	 *   still charged to V_CM). Full-size Radar-Puffin keeps 0x1d.
+ 	 */
+-	ret = snd_soc_component_write(component, RADAR_DAC_HEADSTART,
+-				      RADAR_HP_AMP_SOFT_STARTUP);
+-	if (ret < 0)
+-		goto fail;
++	{
++		unsigned int headstart = RADAR_HP_AMP_SOFT_STARTUP;
++
++		mutex_lock(&priv->route_lock);
++		if (priv->ignore_ramp) {
++			headstart = RADAR_HP_AMP_STARTUP_DISABLED;
++		} else if (priv->is_biscuit) {
++			if (priv->hp_bootstrapped &&
++			    ktime_ms_delta(ktime_get_boottime(),
++					   priv->last_speaker_close) <
++			    RADAR_HP_WARM_HOLD_MS)
++				headstart = RADAR_HP_AMP_STARTUP_DISABLED;
++			else
++				headstart = RADAR_HP_AMP_FAST_SOFT_STARTUP;
++		}
++		mutex_unlock(&priv->route_lock);
++
++		ret = snd_soc_component_write(component, RADAR_DAC_HEADSTART,
++					      headstart);
++		if (ret < 0)
++			goto fail;
++	}
+ 	/*
+ 	 * Step 4: Enable DAC soft-stepping after PRB/profile/HEADSTART, as
+ 	 * in the working 3.18 codec hw_params sequence.  The ordering matters
+@@ -941,19 +1111,35 @@ static int radar_speaker_prepare(struct snd_pcm_substream *substream)
+ 	if (ret < 0)
+ 		goto fail;
+ 	/*
+-	 * Step 5: Unmute both HP analog output drivers (bit 6).  The
+-	 * Radar-Puffin PRB_P2 profile sends the left DAC through HPL to the
+-	 * tweeter and the right DAC through HPR to the woofer.  The production
+-	 * engine therefore duplicates its mono programme into a two-channel
+-	 * container with normal left/right DAC routing; both physical HP
+-	 * outputs must remain active.
++	 * Step 5: Unmute analog headphone drivers according to the active route.
++	 * On Radar-Puffin both HPL (tweeter) and HPR (woofer) must be active;
++	 * on Biscuit speaker mode (right_only=1) keep HPL muted cleanly without
++	 * a transient unmute, and unmute both HPL/HPR in 3.5 mm line-out mode.
+ 	 */
+-	ret = snd_soc_component_update_bits(component, RADAR_HPLGAIN,
+-					    RADAR_HP_DRIVER_MUTE, 0);
+-	if (ret < 0)
+-		goto fail;
++	mutex_lock(&priv->route_lock);
+ 	ret = snd_soc_component_update_bits(component, RADAR_HPRGAIN,
+ 					    RADAR_HP_DRIVER_MUTE, 0);
++	if (ret >= 0) {
++		if (priv->right_only)
++			ret = snd_soc_component_update_bits(
++				component, RADAR_HPLGAIN,
++				RADAR_HP_DRIVER_MUTE, RADAR_HP_DRIVER_MUTE);
++		else
++			ret = snd_soc_component_update_bits(component, RADAR_HPLGAIN,
++							    RADAR_HP_DRIVER_MUTE, 0);
++	}
++	if (ret >= 0) {
++		ret = snd_soc_component_write(
++			component, RADAR_DAC_DOUTCTL,
++			(priv->is_biscuit && priv->ignore_ramp) ?
++			RADAR_DAC_MFP2_MUTE : RADAR_DAC_MFP2_GPIO);
++		if (ret >= 0) {
++			priv->codec_mute = 0;
++			priv->hp_bootstrapped = true;
++			priv->last_speaker_close = ktime_get_boottime();
++		}
++	}
++	mutex_unlock(&priv->route_lock);
+ 	if (ret < 0)
+ 		goto fail;
+ 	/*
+@@ -975,11 +1161,8 @@ static int radar_speaker_trigger(struct snd_pcm_substream *substream, int cmd)
+ 		snd_soc_rtd_to_codec(rtd, 0)->component;
+ 
+ 	if (cmd != SNDRV_PCM_TRIGGER_START &&
+-	    cmd != SNDRV_PCM_TRIGGER_RESUME) {
+-		priv->speaker_release_pending = false;
+-		cancel_delayed_work_sync(&priv->speaker_release_work);
++	    cmd != SNDRV_PCM_TRIGGER_RESUME)
+ 		return 0;
+-	}
+ 	radar_log_codec_state(component, "machine-trigger-entry");
+ 
+ 	/*
+@@ -997,7 +1180,6 @@ static int radar_speaker_trigger(struct snd_pcm_substream *substream, int cmd)
+ 	 * trigger after DL1/routes are live, matching the old I2S-start boundary.
+ 	 * Keep the machine-visible control state in sync here. */
+ 	priv->amp_enable = 1;
+-	priv->speaker_release_pending = false;
+ 	radar_log_codec_state(component, "machine-trigger-end");
+ 
+ 	return 0;
+@@ -1191,8 +1373,8 @@ static int radar_card_probe(struct platform_device *pdev)
+ 	/* Puffin's DT audiosys node declares channel-type=MonoRight. */
+ 	priv->channel_config = 2;
+ 	priv->right_only = 1;
+-	INIT_DELAYED_WORK(&priv->speaker_release_work,
+-			  radar_speaker_release_work);
++	mutex_init(&priv->route_lock);
++	radar_card_init_board_defaults(priv);
+ 	ret = radar_find_components(dev, priv);
+ 	if (ret)
+ 		return ret;

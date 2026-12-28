@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: aslater3 <34077387+aslater3@users.noreply.github.com>
+Date: Tue, 20 Oct 2026 14:09:35 +0000
+Subject: [PATCH 22/40] wifi: wext: fall back to cfg80211 standard handlers
+
+Prefer a device's own standard WEXT handler, then fall back to the
+cfg80211 compatibility handler.  The MT8163 vendor WLAN driver exposes only
+private WEXT handlers on its netdev and implements scan/connect through
+cfg80211.
+
+Imported from LibreEcho-Linux-6.1 ac890a53b229.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/net/wireless/wext-core.c b/net/wireless/wext-core.c
+--- a/net/wireless/wext-core.c
++++ b/net/wireless/wext-core.c
+@@ -701,6 +701,8 @@ static iw_handler get_handler(struct net_device *dev, unsigned int cmd)
+ 	/* Don't "optimise" the following variable, it will crash */
+ 	unsigned int	index;		/* *MUST* be unsigned */
+ 	const struct iw_handler_def *handlers = NULL;
++	const struct iw_handler_def *cfg_handlers = NULL;
++	iw_handler handler = NULL;
+ 
+ #ifdef CONFIG_CFG80211_WEXT
+ 	if (dev->ieee80211_ptr && dev->ieee80211_ptr->wiphy) {
+@@ -708,7 +710,7 @@ static iw_handler get_handler(struct net_device *dev, unsigned int cmd)
+ 		if (dev->ieee80211_ptr->wiphy->flags & (WIPHY_FLAG_SUPPORTS_MLO |
+ 							WIPHY_FLAG_DISABLE_WEXT))
+ 			return NULL;
+-		handlers = dev->ieee80211_ptr->wiphy->wext;
++		cfg_handlers = dev->ieee80211_ptr->wiphy->wext;
+ 	}
+ #endif
+ #ifdef CONFIG_WIRELESS_EXT
+@@ -716,18 +718,26 @@ static iw_handler get_handler(struct net_device *dev, unsigned int cmd)
+ 		handlers = dev->wireless_handlers;
+ #endif
+ 
+-	if (!handlers)
++	if (!handlers && !cfg_handlers)
+ 		return NULL;
+ 
+-	/* Try as a standard command */
++	/* Prefer a device standard handler, then use cfg80211 compatibility.
++	 * Some drivers expose only private WEXT handlers on the netdev while
++	 * implementing standard scan/connect operations through cfg80211.
++	 */
+ 	index = IW_IOCTL_IDX(cmd);
+-	if (index < handlers->num_standard)
+-		return handlers->standard[index];
++	if (handlers && index < handlers->num_standard)
++		handler = handlers->standard[index];
++	if (handler)
++		return handler;
++	if (cfg_handlers && cfg_handlers != handlers &&
++	    index < cfg_handlers->num_standard)
++		return cfg_handlers->standard[index];
+ 
+ #ifdef CONFIG_WEXT_PRIV
+-	/* Try as a private command */
++	/* Private commands remain owned by the device handler table. */
+ 	index = cmd - SIOCIWFIRSTPRIV;
+-	if (index < handlers->num_private)
++	if (handlers && index < handlers->num_private)
+ 		return handlers->private[index];
+ #endif
+ 

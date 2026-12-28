@@ -1,0 +1,245 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: aslater3 <34077387+aslater3@users.noreply.github.com>
+Date: Tue, 20 Oct 2026 11:44:59 +0100
+Subject: [PATCH 30/40] feat(asoc): mt8163: 24-bit speaker playback on DL1
+
+Userspace owns speaker volume (the codec stays at a fixed reference), so a
+16-bit stream loses one bit per 6 dB of attenuation: at a typical master of
+-32 dB only ~11 bits reach the TLV320AIC3204, measured THD+N of a 1 kHz tone
+is -48 dB, and owners hear it as low-quality audio at every volume.
+
+Accept S24_LE and S32_LE on the DL1 memif. As in the 3.18 vendor path
+(mt_soc_pcm_dl1_i2s0Dl1.c), the stream format selects the DL1 fetch format
+(AFE_MEMIF_PBUF_SIZE[17:16]: 1 = 24 bits LSB-aligned, 3 = MSB-aligned),
+sets the O00/O01/O03/O04 24-bit interconnect bits and uses 32-bit words on
+the internal DAC bridge. External I2S_OUT_2 already runs 32-bit slots at
+BCLK = 64 fs, and aic32x4 already sets its word length from the stream, so
+the codec, clocks and DTS are unchanged. S16 streams program exactly the
+values they did before. The Radar machine driver accepts the wide formats;
+the Dot shares this DTS, machine driver and DAC.
+
+The SRAM buffer limit (0x6000 bytes) holds 3072 frames at 8 bytes per
+frame, so wide streams get at most 64 ms of buffering.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+Ported from aslater3/LibreEcho-Linux-6.1@4a3f940b43. The legacy commit wired its contract test into .github/workflows/checks.yml; here it is listed in libreecho/run_contract_tests.py instead.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/libreecho/run_contract_tests.py b/libreecho/run_contract_tests.py
+--- a/libreecho/run_contract_tests.py
++++ b/libreecho/run_contract_tests.py
+@@ -26,6 +26,7 @@ TESTS = (
+     "sound/soc/mediatek/mt8163/test_radar_puffin_hp_outputs.py",
+     "sound/soc/mediatek/mt8163/test_radar_puffin_volume_preservation.py",
+     "sound/soc/mediatek/mt8163/test_radar_puffin_speaker_profile.py",
++    "sound/soc/mediatek/mt8163/test_mt8163_wide_playback_contract.py",
+     "fs/proc/test_proc_map_files_null_mm_contract.py",
+     "tools/mt8163_pstore_contract_test.py",
+     "tools/mt8163_pstore_ramoops_contract_test.py",
+diff --git a/sound/soc/mediatek/mt8163/mt8163-afe.c b/sound/soc/mediatek/mt8163/mt8163-afe.c
+--- a/sound/soc/mediatek/mt8163/mt8163-afe.c
++++ b/sound/soc/mediatek/mt8163/mt8163-afe.c
+@@ -80,6 +80,12 @@
+ #define AFE_I2S_RATE_MASK		GENMASK(11, 8)
+ #define AFE_DL1_MONO			BIT(21)
+ #define AFE_DL1_FORMAT_MASK		GENMASK(17, 16)
++/* DL1 fetch format (3.18 SetMemIfFetchFormatPerSample): 16-bit, 24 bits in
++ * the low bits of a 32-bit word (S24_LE), or 24 bits in the high bits with a
++ * zero low byte (S32_LE). */
++#define AFE_DL1_FORMAT_16BIT		0
++#define AFE_DL1_FORMAT_24BIT_LSB	(1 << 16)
++#define AFE_DL1_FORMAT_24BIT_MSB	(3 << 16)
+ #define AFE_IRQ1_ENABLE			BIT(0)
+ #define AFE_I2S_ENABLE			BIT(0)
+ #define AFE_I2S_FORMAT_I2S		BIT(3)
+@@ -129,6 +135,9 @@
+ #define MT8163_PCM_RATE			48000
+ #define MT8163_PCM_BUFFER_MAX		0x6000
+ #define MT8163_PCM_ALIGN			64
++#define MT8163_PCM_FORMATS		(SNDRV_PCM_FMTBIT_S16_LE | \
++					 SNDRV_PCM_FMTBIT_S24_LE | \
++					 SNDRV_PCM_FMTBIT_S32_LE)
+ 
+ enum mt8163_pin {
+ 	MT8163_PIN_PMIC_IDLE,
+@@ -189,7 +198,7 @@ struct mt8163_afe {
+ 
+ static const struct snd_pcm_hardware mt8163_pcm_hardware = {
+ 	.info = SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER,
+-	.formats = SNDRV_PCM_FMTBIT_S16_LE,
++	.formats = MT8163_PCM_FORMATS,
+ 	.rates = SNDRV_PCM_RATE_48000,
+ 	.rate_min = MT8163_PCM_RATE,
+ 	.rate_max = MT8163_PCM_RATE,
+@@ -559,7 +568,18 @@ static int mt8163_afe_preserve_error(struct mt8163_afe *afe, int primary,
+  * bridge that feeds that output.  The 6.1 candidate originally programmed
+  * only DL1 and I2S_OUT_2's format, leaving the latter stage gated and muted.
+  */
+-static int mt8163_afe_i2s_dac_config(struct mt8163_afe *afe)
++static bool mt8163_pcm_format_wide(snd_pcm_format_t format)
++{
++	return format == SNDRV_PCM_FORMAT_S24_LE ||
++	       format == SNDRV_PCM_FORMAT_S32_LE;
++}
++
++/*
++ * 16-bit streams keep the 3.18 oracle's 16-bit internal DAC words; 24-bit
++ * streams use 32-bit words there too, as 3.18 does for its 24-bit path.  The
++ * external I2S_OUT_2 slots are 32-bit either way (BCLK = 64 fs).
++ */
++static int mt8163_afe_i2s_dac_config(struct mt8163_afe *afe, bool wide)
+ {
+ 	int first = 0;
+ 	int ret;
+@@ -577,6 +597,7 @@ static int mt8163_afe_i2s_dac_config(struct mt8163_afe *afe)
+ 	mt8163_afe_record_error(&first, ret);
+ 	ret = regmap_write(afe->regmap, AFE_I2S_CON1,
+ 			   AFE_I2S_DAC_CONFIG |
++			   (wide ? AFE_I2S_WORD_32 : 0) |
+ 			   (afe->low_jitter ? AFE_I2S_LOW_JITTER : 0));
+ 	mt8163_afe_record_error(&first, ret);
+ 
+@@ -825,7 +846,8 @@ static int mt8163_pcm_hw_params(struct snd_soc_component *component,
+ 
+ 	if (params_rate(params) != MT8163_PCM_RATE ||
+ 	    params_channels(params) < 1 || params_channels(params) > 2 ||
+-	    params_format(params) != SNDRV_PCM_FORMAT_S16_LE ||
++	    (params_format(params) != SNDRV_PCM_FORMAT_S16_LE &&
++	     !mt8163_pcm_format_wide(params_format(params))) ||
+ 	    !bytes || bytes > afe->sram_size ||
+ 	    bytes > MT8163_PCM_BUFFER_MAX ||
+ 	    !IS_ALIGNED(bytes, MT8163_PCM_ALIGN))
+@@ -847,6 +869,12 @@ static int mt8163_pcm_prepare(struct snd_soc_component *component,
+ 			       AFE_I2S_FORMAT_I2S | AFE_I2S_WORD_32 |
+ 			       (afe->low_jitter ? AFE_I2S_LOW_JITTER : 0);
+ 	bool mono = substream->runtime->channels == 1;
++	snd_pcm_format_t format = substream->runtime->format;
++	bool wide = mt8163_pcm_format_wide(format);
++	unsigned int fetch = format == SNDRV_PCM_FORMAT_S32_LE ?
++			     AFE_DL1_FORMAT_24BIT_MSB :
++			     format == SNDRV_PCM_FORMAT_S24_LE ?
++			     AFE_DL1_FORMAT_24BIT_LSB : AFE_DL1_FORMAT_16BIT;
+ 	int safe_ret;
+ 	int ret;
+ 
+@@ -873,7 +901,7 @@ static int mt8163_pcm_prepare(struct snd_soc_component *component,
+ 		goto safe;
+ 
+ 	ret = regmap_update_bits(afe->regmap, AFE_MEMIF_PBUF_SIZE,
+-				 AFE_DL1_FORMAT_MASK, 0);
++				 AFE_DL1_FORMAT_MASK, fetch);
+ 	if (ret)
+ 		goto safe;
+ 	ret = regmap_update_bits(afe->regmap, AFE_DAC_CON1,
+@@ -891,10 +919,11 @@ static int mt8163_pcm_prepare(struct snd_soc_component *component,
+ 	if (ret)
+ 		goto safe;
+ 	ret = regmap_update_bits(afe->regmap, AFE_CONN_24BIT,
+-				 AFE_OUTPUT_FORMAT_24BIT_MASK, 0);
++				 AFE_OUTPUT_FORMAT_24BIT_MASK,
++				 wide ? AFE_OUTPUT_FORMAT_24BIT_MASK : 0);
+ 	if (ret)
+ 		goto safe;
+-	ret = mt8163_afe_i2s_dac_config(afe);
++	ret = mt8163_afe_i2s_dac_config(afe, wide);
+ 	if (ret)
+ 		goto safe;
+ 	ret = regmap_write(afe->regmap, AFE_I2S_CON3, i2s_ext);
+@@ -1086,7 +1115,7 @@ static struct snd_soc_dai_driver mt8163_afe_dai = {
+ 		.channels_min = 1,
+ 		.channels_max = 2,
+ 		.rates = SNDRV_PCM_RATE_48000,
+-		.formats = SNDRV_PCM_FMTBIT_S16_LE,
++		.formats = MT8163_PCM_FORMATS,
+ 	},
+ };
+ 
+diff --git a/sound/soc/mediatek/mt8163/mt8163-radar-puffin.c b/sound/soc/mediatek/mt8163/mt8163-radar-puffin.c
+--- a/sound/soc/mediatek/mt8163/mt8163-radar-puffin.c
++++ b/sound/soc/mediatek/mt8163/mt8163-radar-puffin.c
+@@ -854,7 +854,9 @@ static int radar_speaker_hw_params(struct snd_pcm_substream *substream,
+ 	radar_log_codec_state(codec_dai->component, "machine-hw_params-entry");
+ 	if (params_rate(params) != 48000 ||
+ 	    params_channels(params) != 2 ||
+-	    params_format(params) != SNDRV_PCM_FORMAT_S16_LE) {
++	    (params_format(params) != SNDRV_PCM_FORMAT_S16_LE &&
++	     params_format(params) != SNDRV_PCM_FORMAT_S24_LE &&
++	     params_format(params) != SNDRV_PCM_FORMAT_S32_LE)) {
+ 		dev_err(codec_dai->dev,
+ 			"Radar-Puffin speaker requires duplicated-stereo PCM: "
+ 			"rate=%u channels=%u format=%u\n",
+diff --git a/sound/soc/mediatek/mt8163/test_mt8163_wide_playback_contract.py b/sound/soc/mediatek/mt8163/test_mt8163_wide_playback_contract.py
+new file mode 100644
+--- /dev/null
++++ b/sound/soc/mediatek/mt8163/test_mt8163_wide_playback_contract.py
+@@ -0,0 +1,68 @@
++#!/usr/bin/env python3
++"""Source contract for 24-bit speaker playback on the MT8163 DL1 path.
++
++Userspace owns speaker volume, so a 16-bit stream loses one bit per 6 dB of
++attenuation.  S24_LE/S32_LE must reach the TLV320AIC3204 intact: the DL1 fetch
++format, the O00/O01/O03/O04 24-bit interconnect bits and the internal DAC word
++width all follow the stream format, while S16 keeps the 3.18 oracle values.
++"""
++
++from pathlib import Path
++import re
++
++HERE = Path(__file__).resolve().parent
++AFE = (HERE / "mt8163-afe.c").read_text(encoding="utf-8")
++MACHINE = (HERE / "mt8163-radar-puffin.c").read_text(encoding="utf-8")
++
++
++def function(text: str, name: str) -> str:
++    match = re.search(rf"^static [^\n]*\b{name}\(.*?^}}\n", text,
++                      re.DOTALL | re.MULTILINE)
++    if not match:
++        raise SystemExit(f"{name} not found")
++    return match.group(0)
++
++
++def require(condition: bool, what: str) -> None:
++    if not condition:
++        raise SystemExit(f"wide playback contract: {what}")
++
++
++def main() -> None:
++    formats = re.search(r"#define MT8163_PCM_FORMATS(.*?)\n\n", AFE, re.DOTALL)
++    require(formats is not None, "MT8163_PCM_FORMATS missing")
++    for fmt in ("S16_LE", "S24_LE", "S32_LE"):
++        require(f"SNDRV_PCM_FMTBIT_{fmt}" in formats.group(1), f"{fmt} not advertised")
++    require(AFE.count(".formats = MT8163_PCM_FORMATS") == 2,
++            "PCM hardware and DAI must both advertise MT8163_PCM_FORMATS")
++    require("(1 << 16)" in AFE and "(3 << 16)" in AFE,
++            "DL1 fetch formats 1 (S24_LE) and 3 (S32_LE) missing")
++
++    prepare = function(AFE, "mt8163_pcm_prepare")
++    require("AFE_DL1_FORMAT_MASK, fetch)" in prepare, "DL1 fetch format is not stream-driven")
++    require("SNDRV_PCM_FORMAT_S32_LE ?" in prepare and "AFE_DL1_FORMAT_24BIT_MSB" in prepare,
++            "S32_LE must select the MSB-aligned fetch")
++    require("AFE_DL1_FORMAT_24BIT_LSB : AFE_DL1_FORMAT_16BIT" in prepare,
++            "S24_LE must select the LSB-aligned fetch and S16 stay 16-bit")
++    require("wide ? AFE_OUTPUT_FORMAT_24BIT_MASK : 0" in prepare,
++            "interconnect 24-bit bits must follow the stream width")
++    require("mt8163_afe_i2s_dac_config(afe, wide)" in prepare,
++            "internal DAC word width must follow the stream width")
++    require("AFE_I2S_WORD_32" in prepare, "external I2S slots must stay 32-bit")
++
++    dac = function(AFE, "mt8163_afe_i2s_dac_config")
++    require("(wide ? AFE_I2S_WORD_32 : 0)" in dac,
++            "16-bit streams must keep the 3.18 16-bit internal DAC words")
++
++    hw = function(AFE, "mt8163_pcm_hw_params")
++    require("mt8163_pcm_format_wide(params_format(params))" in hw,
++            "hw_params must accept the wide formats")
++
++    speaker = function(MACHINE, "radar_speaker_hw_params")
++    for fmt in ("S16_LE", "S24_LE", "S32_LE"):
++        require(f"SNDRV_PCM_FORMAT_{fmt}" in speaker, f"machine driver rejects {fmt}")
++    print("mt8163 wide playback contract: PASS")
++
++
++if __name__ == "__main__":
++    main()

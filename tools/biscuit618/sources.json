@@ -1,0 +1,21 @@
+{
+  "linux": {
+    "tag": "v6.18.68",
+    "commit": "a3c82e3f4eda6662daba4bc5b67b4078cc76aa60",
+    "url": "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.68.tar.xz",
+    "sha256": "9d7f704852de64d324b3583de3c639762895dfb4a00ef788a7109ac6591e340b",
+    "queue_sha256": "a84c97bd55f5ec4a3d2bfe464c962750bb39c390638666fa61d1ee8c276fe159"
+  },
+  "conn": {
+    "repo": "aslater3/LibreEcho-mt8163-connectivity",
+    "commit": "768c83b72c6e4d5e64b55a7904ac5a44fb999594",
+    "sha256": "e53f853328a3e80cf2c2dea5cd764b567f3195ba58b183e77212e3e8ad1cc271",
+    "queue_sha256": "2c3c2ac04e226d589eeca403641f24fd84dc5b260dfef0744f1bc508b14af2bb"
+  },
+  "inputs": {
+    "wmt_bringup.c": "295d5e17e4cc382bbec60bc1720b02524203f59b4255167a01eb27d7004f6124",
+    "jack/Kbuild": "e48a32a60119bbb43f4cd91724fabd643cde30d6c5822067d822b587a16e7450",
+    "jack/biscuit_h2w.c": "498aa59459ee528e79b9c75ef6bedd2e4cde340e61067e90155a70e921707f7a",
+    "biscuit.fragment": "0113ae26c3b4a2dd1803d734b0bd866b888f386cee8147844f99018742ccfd56"
+  }
+}
