@@ -4,17 +4,7 @@ This developer prerelease brings the audio integration I use on the Echo 2 (`rad
 
 ### One audio stack, two board builds
 
-```mermaid
-flowchart TD
-    DSP["Echo DSP"] --> Lib["Rust audio library"]
-    ENE["Echo Neural Engine"] --> Lib
-    Lib --> Build["Pinned TECHO5 daemon source<br/>Build once per board"]
-    Build -->|Dot 2| B["Biscuit daemon<br/>7 mics · hardware loopback"]
-    Build -->|Echo 2| R["Radar daemon<br/>7 mics · software reference"]
-    B --> BP["Biscuit slot + initramfs<br/>and Linux 6.18.68 kernel"]
-    R --> RP["Radar slot for an existing<br/>6.18.65-techo5-radar installation"]
-    Assets["Owner-supplied plans and banks"] --> RP
-```
+![The shared Rust library links into separate Biscuit and Radar builds. Biscuit includes a kernel and initramfs; Radar requires an existing compatible kernel.](docs/architecture.png)
 
 Biscuit loads its wake plans from device storage. Radar packages them with its calibration files in the local slot. Neither build is a complete flashable image, and the two slots are not interchangeable.
 

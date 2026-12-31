@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="474" viewBox="0 0 400 474">
+<defs><marker id="tip" markerWidth="5" markerHeight="6" refX="4" refY="3" orient="auto"><path d="M0 0 L5 3 L0 6 Z" fill="#48667d"/></marker></defs>
+<rect width="400" height="474" fill="#ffffff"/>
+<rect x="11" y="12" width="176" height="44" rx="10" fill="#f1f4f8" stroke="#a7b8c7" stroke-width="1.4"/>
+<text x="99" y="40" text-anchor="middle" font-family="Arial, sans-serif" font-size="16" font-weight="700" fill="#142e46">Echo DSP</text>
+<rect x="213" y="12" width="176" height="44" rx="10" fill="#f1f4f8" stroke="#a7b8c7" stroke-width="1.4"/>
+<text x="301" y="40" text-anchor="middle" font-family="Arial, sans-serif" font-size="16" font-weight="700" fill="#142e46">Neural Engine</text>
+<path d="M99 56 V84" stroke="#48667d" stroke-width="2" fill="none" stroke-linejoin="round"  marker-end="url(#tip)"/>
+<path d="M301 56 V84" stroke="#48667d" stroke-width="2" fill="none" stroke-linejoin="round"  marker-end="url(#tip)"/>
+<rect x="12" y="87" width="376" height="63" rx="10" fill="#ebf3ff" stroke="#7aa6da" stroke-width="1.4"/>
+<text x="200" y="111" text-anchor="middle" font-family="Arial, sans-serif" font-size="16" font-weight="700" fill="#142e46">Shared Rust audio library</text>
+<text x="200" y="132" text-anchor="middle" font-family="Arial, sans-serif" font-size="15" font-weight="500" fill="#142e46">Linked into the pinned TECHO5 daemon</text>
+<path d="M99 150 V181" stroke="#48667d" stroke-width="2" fill="none" stroke-linejoin="round"  marker-end="url(#tip)"/>
+<path d="M301 150 V181" stroke="#48667d" stroke-width="2" fill="none" stroke-linejoin="round"  marker-end="url(#tip)"/>
+<rect x="11" y="184" width="176" height="82" rx="10" fill="#ebf3ff" stroke="#7aa6da" stroke-width="1.4"/>
+<text x="99" y="208" text-anchor="middle" font-family="Arial, sans-serif" font-size="16" font-weight="700" fill="#142e46">Dot 2 · Biscuit</text>
+<text x="99" y="229" text-anchor="middle" font-family="Arial, sans-serif" font-size="15" font-weight="500" fill="#142e46">7 microphones</text>
+<text x="99" y="248" text-anchor="middle" font-family="Arial, sans-serif" font-size="15" font-weight="500" fill="#142e46">Hardware loopback</text>
+<rect x="213" y="184" width="176" height="82" rx="10" fill="#ebf3ff" stroke="#7aa6da" stroke-width="1.4"/>
+<text x="301" y="208" text-anchor="middle" font-family="Arial, sans-serif" font-size="16" font-weight="700" fill="#142e46">Echo 2 · Radar</text>
+<text x="301" y="229" text-anchor="middle" font-family="Arial, sans-serif" font-size="15" font-weight="500" fill="#142e46">7 microphones</text>
+<text x="301" y="248" text-anchor="middle" font-family="Arial, sans-serif" font-size="15" font-weight="500" fill="#142e46">Software reference</text>
+<path d="M99 266 V293" stroke="#48667d" stroke-width="2" fill="none" stroke-linejoin="round"  marker-end="url(#tip)"/>
+<path d="M301 266 V293" stroke="#48667d" stroke-width="2" fill="none" stroke-linejoin="round"  marker-end="url(#tip)"/>
+<rect x="11" y="296" width="176" height="82" rx="10" fill="#dff5ee" stroke="#54ac96" stroke-width="1.4"/>
+<text x="99" y="320" text-anchor="middle" font-family="Arial, sans-serif" font-size="16" font-weight="700" fill="#142e46">Kernel + initramfs</text>
+<text x="99" y="341" text-anchor="middle" font-family="Arial, sans-serif" font-size="15" font-weight="500" fill="#142e46">Linux 6.18.68</text>
+<text x="99" y="360" text-anchor="middle" font-family="Arial, sans-serif" font-size="15" font-weight="500" fill="#142e46">and a matching slot</text>
+<rect x="213" y="296" width="176" height="82" rx="10" fill="#dff5ee" stroke="#54ac96" stroke-width="1.4"/>
+<text x="301" y="320" text-anchor="middle" font-family="Arial, sans-serif" font-size="16" font-weight="700" fill="#142e46">Slot only</text>
+<text x="301" y="341" text-anchor="middle" font-family="Arial, sans-serif" font-size="15" font-weight="500" fill="#142e46">Requires existing</text>
+<text x="301" y="360" text-anchor="middle" font-family="Arial, sans-serif" font-size="15" font-weight="500" fill="#142e46">6.18.65 Radar kernel</text>
+<rect x="11" y="404" width="176" height="63" rx="10" fill="#fff2d9" stroke="#dfa642" stroke-width="1.4"/>
+<text x="99" y="428" text-anchor="middle" font-family="Arial, sans-serif" font-size="16" font-weight="700" fill="#142e46">On device</text>
+<text x="99" y="449" text-anchor="middle" font-family="Arial, sans-serif" font-size="15" font-weight="500" fill="#142e46">Wake plans</text>
+<rect x="213" y="404" width="176" height="63" rx="10" fill="#fff2d9" stroke="#dfa642" stroke-width="1.4"/>
+<text x="301" y="428" text-anchor="middle" font-family="Arial, sans-serif" font-size="16" font-weight="700" fill="#142e46">In the slot</text>
+<text x="301" y="449" text-anchor="middle" font-family="Arial, sans-serif" font-size="15" font-weight="500" fill="#142e46">Plans and banks</text>
+</svg>
