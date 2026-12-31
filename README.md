@@ -1,4 +1,8 @@
-## Why I built this fork · Echo Dot 2 (`biscuit`)
+## Echo Dot 2 and Echo 2 · owner v1.0.0-dev.1
+
+This developer prerelease brings the audio integration I use on the Echo 2 (`radar`) to the public fork alongside the Echo Dot 2 (`biscuit`). [Build from source](tools/weddle/README.md) using the pinned [TECHO5 daemon](https://github.com/weddle/techo5/tree/weddle/tools/weddle). This is not a flashable image. Supply compatible plans and any required calibration assets from devices you own. Native builds use manual updates, not the upstream updater.
+
+### Why I built this fork
 
 I started with Echo Refurb OS, a stripped-down Alpine Linux system I built for my second-generation Echo Dot using [LibreEcho’s MT8163 work](https://github.com/aslater3/LibreEcho). One challenge was getting the Dot to hear “Computer” over its own music. I spent a lot of time reverse engineering the stock firmware’s audio and wake-word processing, then optimizing beamforming and echo cancellation for the Dot’s CPU. I also investigated acoustic event detection (AED), which isn’t part of this build.
 
@@ -6,11 +10,11 @@ Eventually I wanted to run [TECHO5](https://github.com/HuskerMinion/techo5) on a
 
 - **[Biscuit on Linux 6.18](tools/biscuit618/README.md):** The Dot gets its own CPU voltage and temperature sensor configuration. The port also addresses stalled microphone capture, a long speaker unmute delay and Wi-Fi hotspot setup.
 - **[Echo DSP](https://github.com/weddle/echo-dsp):** Rust beamforming combines seven microphones. Echo cancellation uses two playback channels to reduce the Dot’s own music in the captured speech.
-- **[Echo Neural Engine](https://github.com/weddle/echo-neural-engine-rs):** On-device “Computer” detection using locally supplied model plans. [My TECHO5 fork](https://github.com/weddle/techo5/tree/weddle) integrates both audio projects into the daemon shared with the Echo Show 8.
+- **[Echo Neural Engine](https://github.com/weddle/echo-neural-engine-rs):** Local “Computer” and, with compatible plans, “Stop” during playback. The same Rust libraries also run on the first-generation Echo Show 5 and Show 8.
 
 Thanks to HuskerMinion and the [TECHO5 Dot contributors](https://github.com/HuskerMinion/techo5-dot) for the platform and [microphone measurements](docs/microphones.md), Andy Slater and the LibreEcho community for the kernel and radio drivers, and the [EchoLocal, EchoMuse and device bring-up contributors](#credits) who made this possible. See [sources and licenses](tools/weddle/README.md#sources-credits-and-licenses).
 
-**[Build the experimental `weddle` branch](tools/weddle/README.md).** The upstream README follows. Its installer and releases do **not** install this fork.
+The upstream README follows. Its installer and releases do **not** install this fork.
 
 ---
 

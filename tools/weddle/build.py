@@ -22,6 +22,7 @@ import mkimage
 import stage_hostapd
 import techo5lib
 
+VERSION = 'v1.0.0-dev.1'
 RELEASE = 'https://github.com/HuskerMinion/techo5-dot/releases/download/dot-v1.0.118/'
 DATABASE = ('https://raw.githubusercontent.com/aslater3/LibreEcho-Platform/'
             '37fc39aa6092491bcb5f12b77a8151179ffd122b/tools/mt8163-arm32/initramfs/')
@@ -74,15 +75,19 @@ def inputs(cache, fetch):
 def native(repo, tmp):
     rev = (HERE / 'techo5.rev').read_text().strip()
     # Export the pinned tree, never the user's working copy or untracked inputs.
-    source = tmp / 'source'
+    source = tmp / 'techo5'
     source.mkdir()
-    with subprocess.Popen(['git', '-C', repo, 'archive', rev, 'echod', 'tools/weddle'],
+    with subprocess.Popen(['git', '-C', repo, 'archive', rev, 'echod', 'tools/weddle', 'NOTICE', 'LICENSE'],
                           stdout=subprocess.PIPE) as archive:
         run('tar', '-xf', '-', '-C', source, stdin=archive.stdout)
         require(archive.wait() == 0, 'missing pinned techo5 commit: ' + rev)
+    for name in ('echo-dsp', 'echo-neural-engine-rs'):
+        sibling = repo.parent / name
+        require(sibling.is_dir(), f'missing sibling checkout: {sibling}')
+        (tmp / name).symlink_to(sibling, target_is_directory=True)
     run('sh', source / 'tools/weddle/build.sh', 'biscuit', tmp / 'native',
         env=dict(os.environ, BISCUIT_HOTSPOT=str(PORTAL), WEDDLE_REVISION=rev[:12],
-                 WEDDLE_VERSION='1.0.118-weddle.1'))
+                 WEDDLE_VERSION=VERSION))
 
 
 def replace(text, old, new):
@@ -110,13 +115,16 @@ def make_slot(tmp, cache, dest):
         (tmp / 'busybox.static').write_bytes(src.extractfile('bin/busybox.static').read())
     run(sys.executable, PORTAL / 'stage_hostapd.py', 'stage', '--cache', cache, '--rootfs', root)
     run(sys.executable, PORTAL / 'stage_hostapd.py', 'verify', '--rootfs', root)
-    runner = replace((LINUX / 'rootfs' / RUNNER).read_text(), 'exec /usr/local/bin/echod run', '''mkdir -p /run/techo5/voice || exit 1
+    runner = replace((LINUX / 'rootfs' / RUNNER).read_text(), 'exec /usr/local/bin/echod run', '''cd / || exit 1
+mkdir -p /run/techo5/voice || exit 1
 export TECHO5_EXCLUSIVE_ASP=biscuit TECHO5_EXCLUSIVE_ASP_STRICT=biscuit
 export TECHO5_BISCUIT_SETUP=1 TECHO5_VOICE_HEALTH=/run/techo5/voice/health
 exec /usr/local/bin/echod run''')
     (tmp / 'runner').write_text(runner)
     run('sh', '-n', tmp / 'runner')
-    added = {RUNNER: tmp / 'runner', DAEMON: tmp / 'native/echod', HOSTAPD: root / HOSTAPD}
+    (tmp / 'release').write_text(f'techo5-dot {VERSION} (Biscuit owner, upstream v1.0.118)\n')
+    added = {RUNNER: tmp / 'runner', DAEMON: tmp / 'native/echod', HOSTAPD: root / HOSTAPD,
+             'etc/techo5-release': tmp / 'release'}
     with tarfile.open(cache / SLOT, 'r|gz') as src, dest.open('wb') as output, gzip.GzipFile(
             filename='', mode='wb', mtime=0, fileobj=output, compresslevel=3) as gz, \
             tarfile.open(fileobj=gz, mode='w|') as dst:
@@ -131,7 +139,11 @@ exec /usr/local/bin/echod run''')
             else:
                 dst.addfile(member, src.extractfile(member) if member.isfile() else None)
         for rel, path, mode in [(HOSTAPD, added[HOSTAPD], 0o755),
-                                ('usr/share/licenses/hostapd/LICENSE', PORTAL / 'hostapd.LICENSE', 0o644)]:
+                                ('usr/share/licenses/hostapd/LICENSE', PORTAL / 'hostapd.LICENSE', 0o644),
+                                ('usr/share/licenses/owner/NOTICE', tmp / 'techo5/NOTICE', 0o644),
+                                ('usr/share/licenses/owner/LICENSE', tmp / 'techo5/LICENSE', 0o644),
+                                ('usr/share/licenses/owner/echo-dsp.LICENSE', tmp / 'echo-dsp/LICENSE', 0o644),
+                                ('usr/share/licenses/owner/ene.LICENSE', tmp / 'echo-neural-engine-rs/LICENSE', 0o644)]:
             member = tarfile.TarInfo(rel)
             member.size, member.mode = path.stat().st_size, mode
             with path.open('rb') as data:

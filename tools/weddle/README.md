@@ -1,30 +1,63 @@
-# Echo Dot 2 (Biscuit) — local 6.18 trial
+# Echo 2 (Radar) and Echo Dot 2 (Biscuit) — v1.0.0-dev.1
 
-This branch combines the [kernel and ten modules](../biscuit618/README.md), the [isolated hotspot](../biscuit-hotspot/apply.sh) and a [pinned revision](techo5.rev) of [the shared native audio build](https://github.com/weddle/techo5/tree/weddle/tools/weddle). No private Git checkout, factory image or attached device is needed to build. Not for Radar or Dot 3. The upstream installer and releases do **not** install this fork.
+These are **local build tools**, not an installer or an OTA release. The two boards use different 6.18 kernels, launchers and slot bases. Never interchange their images or use the upstream updater with these components. Keep a verified backup and working recovery path. The owner daemon uses manual updates only.
 
-The pinned daemon brings in [Echo DSP](https://github.com/weddle/echo-dsp) and [Echo Neural Engine](https://github.com/weddle/echo-neural-engine-rs) through its `tools/weddle/components.lock`. Both source trees travel with the daemon, not as floating dependencies. To inspect the exact pair from a local clone, run `git -C ../techo5-audio show "$(cat tools/weddle/techo5.rev):tools/weddle/components.lock"`. Update the shared fork first, then bump `techo5.rev` here.
+## Shared sources
 
-## Build
-
-Use a case-sensitive Linux build host with the [kernel prerequisites](../biscuit618/README.md) and the [native prerequisites](https://github.com/weddle/techo5/tree/weddle/tools/weddle#native-audio--experimental-fork-builds). Run at this repository's root with a fresh work directory:
+Use case-sensitive Linux, Python 3.11+, Git and the [shared daemon build prerequisites](https://github.com/weddle/techo5/tree/weddle/tools/weddle). Keep all four repositories side by side. From the `techo5-dot` root:
 
 ```sh
-git clone --branch weddle https://github.com/weddle/techo5.git ../techo5-audio
+for repo in techo5 echo-dsp echo-neural-engine-rs; do
+    git clone --branch owner-v1.0.0-dev.1 --depth 1 "https://github.com/weddle/$repo.git" "../$repo"
+done
+git -C ../techo5 checkout --detach "$(cat tools/weddle/techo5.rev)"
+```
+
+Use the matching dev release of both Rust projects. The build reads their working trees, not bundled snapshots. Start with clean sources and record both revisions. Go and Cargo may need network access on a cold cache. Neither daemon build requires a connected device or model files.
+
+## Radar: local rootfs only
+
+This targets an **existing Echo 2nd generation running `6.18.65-techo5-radar`** with its matching boot environment, drivers and device firmware. This repository does **not** build that kernel, provision the hardware or convert a stock device. The launcher checks both Radar IDME and the exact kernel release before starting `echod`. Neither the older upstream 6.1 kernel nor the Biscuit build below is a substitute.
+
+Build the daemon in a fresh directory:
+
+```sh
+sh ../techo5/tools/weddle/build.sh radar "$PWD/../radar-native"
+sha256sum ../radar-native/echod
+```
+
+For the slot, supply the original `arm-dot` rootfs from [dot-v1.0.120](https://github.com/HuskerMinion/techo5-dot/releases/tag/dot-v1.0.120), plus compatible files from a device you own: `odyssey_encoder.ene` and `odyssey_msww.ene` in `MODELS`, `radar_fbfv2.cfg` and `wola_768.cfg` in `BANKS`. Keep these and the output outside all checkouts. Set `STOCK`, `MODELS`, `BANKS` and `DAEMON_SHA256` first. Use the recorded SHA-256 of the specific Radar daemon you approved, not a digest inferred from an untrusted input.
+
+```sh
+python3 -B tools/weddle/radar.py "$STOCK" ../radar-native/echod \
+    "$DAEMON_SHA256" "$MODELS" "$BANKS" ../radar-slot.tgz
+sha256sum ../radar-slot.tgz
+```
+
+The packager checks the stock archive, daemon digest, manual-update policy, [Echo DSP](https://github.com/weddle/echo-dsp) profile, plans and bank hashes. It preserves the upstream supervisor and replaces its launch settings, the daemon and the release label. **The output contains your models and banks. Do not publish it.** Use a fresh filename on a filesystem supporting hard links.
+
+The launcher enables strict Radar capture, paired Odyssey and native Stop. On schedutil with the expected 600 MHz minimum and an advertised 871 MHz operating point it raises the minimum to 871 MHz; this may increase power use. Packaging does not change stored settings. Select **Computer (Native)** (`ene_computer`, not `computer`) for this path. Check the actual device's capture, mute, wake, Stop, Home Assistant connection and slot health separately.
+
+## Biscuit: kernel, initramfs and local slot
+
+Install the [kernel prerequisites](../biscuit618/README.md). This build combines Linux `6.18.68-techo5-biscuit`, ten matching modules, the [isolated hotspot](../biscuit-hotspot/apply.sh) and a [pinned daemon source](techo5.rev). Use fresh work and output directories:
+
+```sh
 export CACHE="$PWD/../biscuit-cache" WORK="$PWD/../biscuit-build"
 make -C tools/biscuit618 fetch
 python3 -B tools/weddle/build.py --cache "$CACHE" --fetch-only
 make -C tools/biscuit618 build JOBS=4
 make -C tools/biscuit618 verify
 python3 -B tools/weddle/build.py --cache "$CACHE" --kernel "$WORK/out" \
-    --techo5 ../techo5-audio --out ../biscuit-trial
+    --techo5 ../techo5 --out ../biscuit-trial
 (cd ../biscuit-trial && sha256sum -c SHA256SUMS)
 ```
 
-Go and Cargo need network access on a cold cache. The Python builder uses `git archive` at the pinned commit, not a dirty working tree. If splitting the kernel and packaging hosts, verify on the first host and transfer the entire `out` directory intact over a trusted channel. Never take an untrusted kernel on the strength of its bundled checksums.
+The Python builder exports `echod` and `tools/weddle` via `git archive` at the pinned `techo5` commit and runs `sh tools/weddle/build.sh biscuit NEW_OUTPUT_DIRECTORY` with the hotspot patch. If splitting the kernel and packaging hosts, verify on the first host and transfer the entire `out` directory intact over a trusted channel. Never take an untrusted kernel on the strength of its bundled checksums.
 
 **Outputs are components, not flash targets**: a raw dual-DTB kernel, `initramfs.gz` and `slot.tgz`. No Android header, MTK wrapper, recovery image, signature, flashing or bootloader re-arm is provided. The slot is a modified local artifact, not an upstream-signed release. Keep it paired with this exact initramfs: it checks the slot's startup scripts and native binaries before binding the 6.18 scripts from RAM. It does not accept an arbitrary previous slot as a rollback. Do not deploy through the upstream OTA updater. Preserve a tested recovery path and backup first.
 
-The unit must already supply its own [radio and microphone firmware](../biscuit618/README.md#output-contract) in the TECHO5 store. Transient writes go to tmpfs; the root and slot store are sealed read-only after startup preparation, with isolated writes for slot management. SSH follows upstream preferences. **External** must be selected for strict linked processing; a slot cannot pass the native health gate on Built-in alone. [Computer (Odyssey)](https://github.com/weddle/techo5/tree/weddle/tools/weddle/native) requires compatible local plans. The 6.18 AP trial temporarily replaces station mode on `ap0` and provides DHCP, not routed Internet or captive-portal sign-in. Boot, AP association, reconnection, wake and physical mute all require device qualification.
+The unit must already supply its own [radio and microphone firmware](../biscuit618/README.md#output-contract) in the TECHO5 store. Transient writes go to tmpfs; the root and slot store are sealed read-only after startup preparation, with isolated writes for slot management. SSH follows upstream preferences. **External** must be selected for strict linked processing; a slot cannot pass the native health gate on Built-in alone. **Computer (Native)** requires compatible `odyssey_encoder.ene` and `odyssey_msww.ene` from your own device in `/data/techo5-linux/odyssey/`. The Biscuit builder does not package them. The 6.18 AP trial temporarily replaces station mode on `ap0` and provides DHCP, not routed Internet or captive-portal sign-in. Boot, AP association, reconnection, wake and physical mute all require device qualification.
 
 ## Sources, credits and licenses
 
