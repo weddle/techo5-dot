@@ -14,10 +14,8 @@ import tempfile
 SIBLINGS = Path(__file__).resolve().parents[3]
 VERSION = 'v1.0.0-dev.1'
 ROOTFS = '1a31ff3508a585b6fadf0f3376b5c15656cf295887fcaa53049293f88e12b15a'
-PLANS = {
-    'odyssey_encoder.ene': '56d4be42ddc6d80db54253b0f5801a14af75d1bc18d9cac794ff78605c1a3751',
-    'odyssey_msww.ene': 'b67e9cb11a64c4f178ee727a3f453aa7fb631ec9545f89dbd5712d51cfa9d6dd',
-}
+# Original Odyssey bundle: both graphs, manifest, scorer configs and all sidecars.
+MODEL_SHA = '7eb5db0b7a70083bfa353c502667d731d79da36aa44fc9926fc168ab53b660f4'
 CAL = SIBLINGS / 'echo-dsp/crates/echo-platform/profiles/radar.wola-calibration.json'
 CAL_SHA = 'c8a081ba2d858a0b08f6f7fa3f286259ffd9c00dff79f722594dda4a626ec8ac'
 LAUNCH = b'''# Keep Viper's cwd search away from the extensionless echod executable.
@@ -61,9 +59,6 @@ def package(stock, daemon, qualified_sha, models, assets, output):
              'licenses/LICENSE': SIBLINGS / 'techo5/LICENSE',
              'licenses/echo-dsp.LICENSE': SIBLINGS / 'echo-dsp/LICENSE',
              'licenses/ene.LICENSE': SIBLINGS / 'echo-neural-engine-rs/LICENSE'}
-    for name, digest in PLANS.items():
-        check(models / name, digest)
-        extra['odyssey/' + name] = models / name
     bank = json.loads(CAL.read_bytes())['capture']['beamformer']
     for key in ('fbfv2', 'wola_proto'):
         name = Path(bank[key + '_path']).name
@@ -74,11 +69,49 @@ def package(stock, daemon, qualified_sha, models, assets, output):
         staged = Path(scratch) / 'slot.tgz'
         with staged.open('xb') as stream:
             os.fchmod(stream.fileno(), 0o600)
-            write_slot(stock, daemon, extra, stream)
+            write_slot(stock, daemon, extra, models, stream)
         os.link(staged, output)
 
 
-def write_slot(stock, daemon, extra, stream):
+class _HashedReader:
+    """Hash the bytes tarfile actually consumes, not a separate read of the path."""
+
+    def __init__(self, source):
+        self.source = source
+        self.digest = hashlib.sha256()
+
+    def read(self, size):
+        data = self.source.read(size)
+        self.digest.update(data)
+        return data
+
+
+def _add_models(dst, models, expected):
+    if models.is_symlink() or not models.is_dir():
+        raise ValueError(f'expected a local model directory: {models}')
+    inventory = hashlib.sha256()
+    # Match the bundle digest's component-wise path order and binary file hashes.
+    for path in sorted(models.rglob('*')):
+        if path.is_symlink():
+            raise ValueError(f'unsupported model link: {path}')
+        if path.is_dir():
+            continue
+        if not path.is_file():
+            raise ValueError(f'unsupported model entry: {path}')
+        name = path.relative_to(models).as_posix()
+        member = tarfile.TarInfo('usr/share/techo5/odyssey/' + name)
+        member.mode = 0o600
+        with path.open('rb') as src:
+            member.size = os.fstat(src.fileno()).st_size
+            reader = _HashedReader(src)
+            dst.addfile(member, reader)
+        inventory.update(name.encode('utf-8') + b'\0')
+        inventory.update(reader.digest.digest())
+    if inventory.hexdigest() != expected:
+        raise ValueError(f'unexpected Odyssey bundle SHA-256: {models}')
+
+
+def write_slot(stock, daemon, extra, models, stream):
     binary, run, release = 'usr/local/bin/echod', 'usr/local/sbin/techo5-run', 'etc/techo5-release'
     pending = {binary, run, release}
     with (tarfile.open(stock, 'r|gz') as src,
@@ -108,6 +141,7 @@ def write_slot(stock, daemon, extra, stream):
             dst.addfile(m, io.BytesIO(data))
         if pending:
             raise ValueError(f'incomplete rootfs: {pending}')
+        _add_models(dst, models, MODEL_SHA)
         for name, path in extra.items():
             m = tarfile.TarInfo('usr/share/techo5/' + name)
             m.size = path.stat().st_size

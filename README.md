@@ -1,14 +1,14 @@
 ## Echo Dot 2 and Echo 2 · owner v1.0.0-dev.1
 
-This developer prerelease brings the audio integration I use on the Echo 2 (`radar`) to the public fork alongside the Echo Dot 2 (`biscuit`). [Build from source](tools/weddle/README.md) using the pinned [TECHO5 daemon](https://github.com/weddle/techo5/tree/weddle/tools/weddle). This is not a flashable image. Supply compatible plans and any required calibration assets from devices you own. Native builds use manual updates, not the upstream updater.
+This developer prerelease brings the audio integration I use on the Echo 2 (`radar`) to the public fork alongside the Echo Dot 2 (`biscuit`). [Build from source](tools/weddle/README.md) using the pinned [TECHO5 daemon](https://github.com/weddle/techo5/tree/weddle/tools/weddle). This is not a flashable image. Supply compatible models and any required calibration assets from devices you own. Native builds use manual updates, not the upstream updater.
 
 ### One audio stack, two board builds
 
 ![The shared Rust library links into separate Biscuit and Radar builds. Biscuit includes a kernel and initramfs; Radar requires an existing compatible kernel.](docs/architecture.png)
 
-Biscuit loads its wake plans from device storage. Radar packages them with its calibration files in the local slot. Neither build is a complete flashable image, and the two slots are not interchangeable.
+Biscuit loads its wake models from device storage. Radar packages them with its calibration files in the local slot. Neither build is a complete flashable image, and the two slots are not interchangeable.
 
-Both builds use the same Odyssey model family without loading Amazon's inference libraries. The ENE1 plans describe how to run the model and interpret its scores; the board profile describes how to capture the audio. [Why ENE1 instead of vendor binaries, ONNX or TFLite?](https://github.com/weddle/echo-neural-engine-rs#why-ene1)
+Both builds use the original Odyssey model directory. The Rust listener reads the ONNX encoder, detection head and wake settings directly, packing weights in memory at load time. No conversion step or Amazon inference library is required.
 
 ### Why I built this fork
 
@@ -18,7 +18,7 @@ Eventually I wanted to run [TECHO5](https://github.com/HuskerMinion/techo5) on a
 
 - **[Biscuit on Linux 6.18](tools/biscuit618/README.md):** The Dot gets its own CPU voltage and temperature sensor configuration. The port also addresses stalled microphone capture, a long speaker unmute delay and Wi-Fi hotspot setup.
 - **[Echo DSP](https://github.com/weddle/echo-dsp):** Rust beamforming combines seven microphones. Echo cancellation uses two playback channels to reduce the Dot’s own music in the captured speech.
-- **[Echo Neural Engine](https://github.com/weddle/echo-neural-engine-rs):** Local “Computer” and, with compatible plans, “Stop” during playback. The same Rust libraries also run on the first-generation Echo Show 5 and Show 8.
+- **[Echo Neural Engine](https://github.com/weddle/echo-neural-engine-rs):** Local “Computer” and, with compatible models, “Stop” during playback. The same Rust libraries also run on the first-generation Echo Show 5 and Show 8.
 
 Thanks to HuskerMinion and the [TECHO5 Dot contributors](https://github.com/HuskerMinion/techo5-dot) for the platform and [microphone measurements](docs/microphones.md), Andy Slater and the LibreEcho community for the kernel and radio drivers, and the [EchoLocal, EchoMuse and device bring-up contributors](#credits) who made this possible. See [sources and licenses](tools/weddle/README.md#sources-credits-and-licenses).
 

@@ -32,8 +32,8 @@
 <text x="301" y="360" text-anchor="middle" font-family="Arial, sans-serif" font-size="15" font-weight="500" fill="#142e46">6.18.65 Radar kernel</text>
 <rect x="11" y="404" width="176" height="63" rx="10" fill="#fff2d9" stroke="#dfa642" stroke-width="1.4"/>
 <text x="99" y="428" text-anchor="middle" font-family="Arial, sans-serif" font-size="16" font-weight="700" fill="#142e46">On device</text>
-<text x="99" y="449" text-anchor="middle" font-family="Arial, sans-serif" font-size="15" font-weight="500" fill="#142e46">Wake plans</text>
+<text x="99" y="449" text-anchor="middle" font-family="Arial, sans-serif" font-size="15" font-weight="500" fill="#142e46">Wake models</text>
 <rect x="213" y="404" width="176" height="63" rx="10" fill="#fff2d9" stroke="#dfa642" stroke-width="1.4"/>
 <text x="301" y="428" text-anchor="middle" font-family="Arial, sans-serif" font-size="16" font-weight="700" fill="#142e46">In the slot</text>
-<text x="301" y="449" text-anchor="middle" font-family="Arial, sans-serif" font-size="15" font-weight="500" fill="#142e46">Plans and banks</text>
+<text x="301" y="449" text-anchor="middle" font-family="Arial, sans-serif" font-size="15" font-weight="500" fill="#142e46">Models and banks</text>
 </svg>
