@@ -8,6 +8,8 @@ This developer prerelease brings the audio integration I use on the Echo 2 (`rad
 
 Biscuit loads its wake plans from device storage. Radar packages them with its calibration files in the local slot. Neither build is a complete flashable image, and the two slots are not interchangeable.
 
+Both builds use the same Odyssey model family without loading Amazon's inference libraries. The ENE1 plans describe how to run the model and interpret its scores; the board profile describes how to capture the audio. [Why ENE1 instead of vendor binaries, ONNX or TFLite?](https://github.com/weddle/echo-neural-engine-rs#why-ene1)
+
 ### Why I built this fork
 
 I started with Echo Refurb OS, a stripped-down Alpine Linux system I built for my second-generation Echo Dot using [LibreEcho’s MT8163 work](https://github.com/aslater3/LibreEcho). One challenge was getting the Dot to hear “Computer” over its own music. I spent a lot of time reverse engineering the stock firmware’s audio and wake-word processing, then optimizing beamforming and echo cancellation for the Dot’s CPU. I also investigated acoustic event detection (AED), which isn’t part of this build.
