@@ -2,6 +2,22 @@
 
 This developer prerelease brings the audio integration I use on the Echo 2 (`radar`) to the public fork alongside the Echo Dot 2 (`biscuit`). [Build from source](tools/weddle/README.md) using the pinned [TECHO5 daemon](https://github.com/weddle/techo5/tree/weddle/tools/weddle). This is not a flashable image. Supply compatible plans and any required calibration assets from devices you own. Native builds use manual updates, not the upstream updater.
 
+### One audio stack, two board builds
+
+```mermaid
+flowchart TD
+    DSP["Echo DSP"] --> Lib["Rust audio library"]
+    ENE["Echo Neural Engine"] --> Lib
+    Lib --> Build["Pinned TECHO5 daemon source<br/>Build once per board"]
+    Build -->|Dot 2| B["Biscuit daemon<br/>7 mics · hardware loopback"]
+    Build -->|Echo 2| R["Radar daemon<br/>7 mics · software reference"]
+    B --> BP["Biscuit slot + initramfs<br/>and Linux 6.18.68 kernel"]
+    R --> RP["Radar slot for an existing<br/>6.18.65-techo5-radar installation"]
+    Assets["Owner-supplied plans and banks"] --> RP
+```
+
+Biscuit loads its wake plans from device storage. Radar packages them with its calibration files in the local slot. Neither build is a complete flashable image, and the two slots are not interchangeable.
+
 ### Why I built this fork
 
 I started with Echo Refurb OS, a stripped-down Alpine Linux system I built for my second-generation Echo Dot using [LibreEcho’s MT8163 work](https://github.com/aslater3/LibreEcho). One challenge was getting the Dot to hear “Computer” over its own music. I spent a lot of time reverse engineering the stock firmware’s audio and wake-word processing, then optimizing beamforming and echo cancellation for the Dot’s CPU. I also investigated acoustic event detection (AED), which isn’t part of this build.
